@@ -163,6 +163,9 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS removed_members(telegram_id INTEGER PRIMARY KEY,removed_by INTEGER NOT NULL,reason TEXT NOT NULL,removed_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS moderation_events(id INTEGER PRIMARY KEY,telegram_id INTEGER NOT NULL,actor_id INTEGER NOT NULL,action TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL);
+
             CREATE TABLE IF NOT EXISTS chat_groups(id INTEGER PRIMARY KEY,name TEXT NOT NULL,owner_id INTEGER NOT NULL,created_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS chat_members(group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('invited','active')),PRIMARY KEY(group_id,user_id));
             CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,body TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(user_id,request_id));
@@ -326,6 +329,7 @@ def verify_init_data(
             )
         )
 
+    check_member_access(user["id"])
     return user
 
 
@@ -359,9 +363,16 @@ def require_admin(
 # USER DATABASE
 # -------------------------------------------------
 
+def check_member_access(telegram_id):
+    with db() as con:
+        if con.execute('SELECT 1 FROM removed_members WHERE telegram_id=?',(telegram_id,)).fetchone():
+            raise HTTPException(403,'Your access to this platform has been removed. Contact an admin.')
+
+
 def get_or_create_user(
     tg
 ):
+    check_member_access(tg['id'])
 
     telegram_id = int(
         tg["id"]
@@ -651,6 +662,8 @@ class MemberResponse(BaseModel):
     first_name: str | None
     username: str | None
     joined_at: str
+    removed: bool = False
+    protected: bool = False
 
 
 class MembersResponse(BaseModel):
@@ -691,12 +704,12 @@ async def admin_members(
     with db() as con:
         total = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         rows = con.execute(
-            "SELECT u.id, u.first_name, u.username, u.created_at AS joined_at "
+            "SELECT u.id, u.telegram_id, u.first_name, u.username, u.created_at AS joined_at, EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id) AS removed "
             "FROM users u ORDER BY u.id DESC LIMIT ? OFFSET ?",
             (page_size, (page - 1) * page_size),
         ).fetchall()
     return {
-        "members": [dict(row) for row in rows],
+        "members": [{**{k:row[k] for k in row.keys() if k!='telegram_id'}, "protected":is_admin(row["telegram_id"])} for row in rows],
         "total": total, "page": page, "page_size": page_size,
     }
 
@@ -738,7 +751,10 @@ async def admin_message_member(
 async def receive_member_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or not update.message or update.effective_chat.type != 'private':
         return
-    user = get_or_create_user(update.effective_user.to_dict())
+    try:
+        user = get_or_create_user(update.effective_user.to_dict())
+    except HTTPException:
+        return
     message = update.message
     attachment = None
     photos = getattr(message, 'photo', None)
@@ -1093,3 +1109,34 @@ async def send_group_message(gid:int,req:GroupMessage,x_telegram_init_data:str=H
             return {'ok':True,'id':old['id']}
         mid=c.execute('INSERT INTO chat_messages(group_id,user_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(gid,u['id'],req.body,str(req.request_id),now_iso())).lastrowid
     return {'ok':True,'id':mid}
+
+
+
+class MemberModeration(BaseModel):
+    action: Literal['remove','restore']
+    reason: str = Field(min_length=1,max_length=500)
+    @field_validator('reason')
+    @classmethod
+    def clean(cls,v):
+        if not v.strip():raise ValueError('Enter a reason.')
+        return v.strip()
+
+
+@api.post('/api/admin/members/{member_id}/access')
+async def moderate_member(member_id:int,req:MemberModeration,x_telegram_init_data:str=Header(default='')):
+    actor=require_admin(x_telegram_init_data)
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        target=c.execute('SELECT telegram_id FROM users WHERE id=?',(member_id,)).fetchone()
+        if not target:raise HTTPException(404,'Member not found.')
+        if is_admin(target['telegram_id']):raise HTTPException(403,'Admin accounts cannot be removed here.')
+        if req.action=='remove':
+            c.execute('INSERT INTO removed_members VALUES(?,?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET removed_by=excluded.removed_by,reason=excluded.reason,removed_at=excluded.removed_at',(target['telegram_id'],actor['id'],req.reason,now_iso()))
+            c.execute('UPDATE social_profiles SET published=0 WHERE user_id=?',(member_id,))
+            c.execute('DELETE FROM chat_members WHERE user_id=?',(member_id,))
+        else:
+            c.execute('DELETE FROM removed_members WHERE telegram_id=?',(target['telegram_id'],))
+            # Restore ownership access for groups still owned by this member.
+            c.execute("INSERT OR IGNORE INTO chat_members(group_id,user_id,status) SELECT id,owner_id,'active' FROM chat_groups WHERE owner_id=?",(member_id,))
+        c.execute('INSERT INTO moderation_events(telegram_id,actor_id,action,reason,created_at) VALUES(?,?,?,?,?)',(target['telegram_id'],actor['id'],req.action,req.reason,now_iso()))
+    return {'ok':True,'removed':req.action=='remove'}
