@@ -168,6 +168,15 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS profile_posts(
+                id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+                body TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_profile_posts ON profile_posts(user_id,id DESC);
+            CREATE TABLE IF NOT EXISTS profile_likes(
+                post_id INTEGER NOT NULL REFERENCES profile_posts(id),
+                user_id INTEGER NOT NULL REFERENCES users(id), PRIMARY KEY(post_id,user_id)
+            );
             CREATE TABLE IF NOT EXISTS social_profiles(
                 user_id INTEGER PRIMARY KEY REFERENCES users(id),
                 display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '',
@@ -1765,3 +1774,68 @@ async def view_profile(member_id: int,x_telegram_init_data: str = Header(default
         row=con.execute('SELECT * FROM social_profiles WHERE user_id=? AND (published=1 OR user_id=?)',(member_id,user['id'])).fetchone()
     if not row: raise HTTPException(404,'This profile is not available.')
     return social_view(row)
+
+
+class ProfilePostInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    body: str = Field(min_length=1,max_length=2000)
+    @field_validator('body')
+    @classmethod
+    def nonblank(cls,value):
+        if not value.strip(): raise ValueError('Write something first.')
+        return value.strip()
+
+class ProfileLikeInput(BaseModel):
+    liked: bool
+    model_config = {'extra':'forbid'}
+
+
+def require_visible_profile(con,owner,viewer):
+    if owner==viewer: return
+    if not con.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(owner,)).fetchone():
+        raise HTTPException(404,'This page is private or unavailable.')
+
+
+@api.get('/api/profiles/{member_id}/posts')
+async def profile_posts(member_id:int,page:int=Query(default=1,ge=1,le=1000000),x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        require_visible_profile(con,member_id,user['id'])
+        rows=con.execute("""SELECT p.*,
+            (SELECT COUNT(*) FROM profile_likes l WHERE l.post_id=p.id) AS likes,
+            EXISTS(SELECT 1 FROM profile_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked
+            FROM profile_posts p WHERE p.user_id=? ORDER BY p.id DESC LIMIT 20 OFFSET ?""",(user['id'],member_id,(page-1)*20)).fetchall()
+        total=con.execute('SELECT COUNT(*) FROM profile_posts WHERE user_id=?',(member_id,)).fetchone()[0]
+    return {'posts':[dict(r) for r in rows],'total':total,'page':page}
+
+
+@api.post('/api/profiles/me/posts')
+async def publish_profile_post(req:ProfilePostInput,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        cur=con.execute('INSERT INTO profile_posts(user_id,body,created_at) VALUES(?,?,?)',(user['id'],req.body,now_iso()))
+    return {'ok':True,'id':cur.lastrowid}
+
+
+@api.delete('/api/profile-posts/{post_id}')
+async def delete_profile_post(post_id:int,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        con.execute('BEGIN IMMEDIATE')
+        if not con.execute('SELECT 1 FROM profile_posts WHERE id=? AND user_id=?',(post_id,user['id'])).fetchone():raise HTTPException(404,'Post not found.')
+        con.execute('DELETE FROM profile_likes WHERE post_id=?',(post_id,))
+        con.execute('DELETE FROM profile_posts WHERE id=?',(post_id,))
+    return {'ok':True}
+
+
+@api.put('/api/profile-posts/{post_id}/like')
+async def like_profile_post(post_id:int,req:ProfileLikeInput,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        con.execute('BEGIN IMMEDIATE')
+        post=con.execute('SELECT user_id FROM profile_posts WHERE id=?',(post_id,)).fetchone()
+        if not post:raise HTTPException(404,'Post not found.')
+        require_visible_profile(con,post['user_id'],user['id'])
+        if req.liked:con.execute('INSERT OR IGNORE INTO profile_likes VALUES(?,?)',(post_id,user['id']))
+        else:con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,user['id']))
+    return {'ok':True}
