@@ -1,4 +1,5 @@
 import os
+import asyncio
 import base64
 import binascii
 import json
@@ -530,7 +531,15 @@ async def lifespan(
 
     init_db()
 
-    await telegram_bot.initialize()
+    for attempt in range(4):
+        try:
+            await telegram_bot.initialize()
+            break
+        except NetworkError:
+            if attempt == 3:
+                raise
+            logger.warning('Telegram initialization delayed; retrying connection')
+            await asyncio.sleep(2 ** attempt)
 
     await telegram_bot.start()
 
