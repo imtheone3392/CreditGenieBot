@@ -163,6 +163,8 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS chat_read_state(group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,last_id INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(group_id,user_id));
+
             CREATE TABLE IF NOT EXISTS removed_members(telegram_id INTEGER PRIMARY KEY,removed_by INTEGER NOT NULL,reason TEXT NOT NULL,removed_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS moderation_events(id INTEGER PRIMARY KEY,telegram_id INTEGER NOT NULL,actor_id INTEGER NOT NULL,action TEXT NOT NULL,reason TEXT NOT NULL,created_at TEXT NOT NULL);
 
@@ -1140,3 +1142,36 @@ async def moderate_member(member_id:int,req:MemberModeration,x_telegram_init_dat
             c.execute("INSERT OR IGNORE INTO chat_members(group_id,user_id,status) SELECT id,owner_id,'active' FROM chat_groups WHERE owner_id=?",(member_id,))
         c.execute('INSERT INTO moderation_events(telegram_id,actor_id,action,reason,created_at) VALUES(?,?,?,?,?)',(target['telegram_id'],actor['id'],req.action,req.reason,now_iso()))
     return {'ok':True,'removed':req.action=='remove'}
+
+
+
+class ChatReadInput(BaseModel):
+    through_id:int=Field(ge=0)
+
+@api.post('/api/groups/{gid}/read')
+async def mark_chat_read(gid:int,req:ChatReadInput,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');group_access(c,gid,u['id'])
+        latest=c.execute('SELECT COALESCE(MAX(id),0) FROM chat_messages WHERE group_id=?',(gid,)).fetchone()[0]
+        cursor=min(req.through_id,latest)
+        c.execute('INSERT INTO chat_read_state VALUES(?,?,?) ON CONFLICT(group_id,user_id) DO UPDATE SET last_id=MAX(last_id,excluded.last_id)',(gid,u['id'],cursor))
+    return {'ok':True}
+
+@api.get('/api/alerts')
+async def social_alerts(x_telegram_init_data:str=Header(default='')):
+    tg=verify_init_data(x_telegram_init_data);u=get_or_create_user(tg)
+    with db() as c:
+        rows=c.execute("SELECT g.id,g.name,m.status,(SELECT COUNT(*) FROM chat_messages x WHERE x.group_id=g.id AND x.user_id!=? AND x.id>COALESCE(r.last_id,0)) AS unread FROM chat_groups g JOIN chat_members m ON m.group_id=g.id LEFT JOIN chat_read_state r ON r.group_id=g.id AND r.user_id=m.user_id WHERE m.user_id=? ORDER BY g.id DESC",(u['id'],u['id'])).fetchall()
+        alerts=[{'kind':'invite' if r['status']=='invited' else 'group','group_id':r['id'],'title':r['name'],'count':1 if r['status']=='invited' else r['unread']} for r in rows if r['status']=='invited' or r['unread']]
+        if is_admin(tg['id']):
+            unread=c.execute("SELECT COUNT(*) FROM member_messages WHERE direction='incoming' AND read_at IS NULL").fetchone()[0]
+            if unread:alerts.append({'kind':'admin','title':'Member inbox','count':unread})
+    return {'alerts':alerts,'total':sum(a['count'] for a in alerts)}
+
+@api.get('/api/feed')
+async def social_feed(page:int=Query(default=1,ge=1,le=1000000),x_telegram_init_data:str=Header(default='')):
+    verify_init_data(x_telegram_init_data)
+    with db() as c:
+        rows=c.execute("SELECT p.id,p.user_id,p.body,p.created_at,s.display_name,s.photo FROM profile_posts p JOIN social_profiles s ON s.user_id=p.user_id WHERE s.published=1 ORDER BY p.id DESC LIMIT 20 OFFSET ?",((page-1)*20,)).fetchall()
+    return {'posts':[dict(r) for r in rows],'page':page}
