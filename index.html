@@ -462,26 +462,6 @@ select{width:100%;padding:14px;border:1px solid #52626d;border-radius:10px;backg
 </div>
 
 
-<!-- SINGLE PROFILE SEARCH -->
-<section class="card">
-  <div class="card-head"><h2>SINGLE PROFILE<br>SEARCH</h2><span class="pill">$13 on approval</span></div>
-  <p class="help">THE POWER IN YOUR HAND</p>
-  <form id="characterRequestForm" class="grid">
-    <label for="profileAlias">Name of character</label>
-    <input id="profileAlias" maxlength="80" required placeholder="Name of character" autocomplete="off">
-    <label for="profileBirthYear">Birth year of character</label>
-    <input id="profileBirthYear" maxlength="4" pattern="[0-9]{4}" inputmode="numeric" required placeholder="Birth year of character" autocomplete="off">
-    <label for="profileState">State of character</label>
-    <input id="profileState" maxlength="40" required placeholder="State of character (example: Neon)" autocomplete="off">
-    <button id="submitCharacterBtn" type="submit">SEARCH PROFILE</button>
-  </form>
-  <div id="aliasSearchResult" class="section-gap"></div>
-  <div id="characterStatus" class="status" role="status" aria-live="polite"></div>
-  <div class="card-head section-gap"><h2 style="font-size:20px">MY PROFILE SEARCHES</h2></div>
-  <div id="characterHistory"></div>
-</section>
-
-
 <!-- WALLET -->
 <section class="card" id="walletSection">
 
@@ -625,7 +605,7 @@ select{width:100%;padding:14px;border:1px solid #52626d;border-radius:10px;backg
     </div>
 
     <div class="admin-sub">
-      View members, send Telegram messages, review Bank Job requests,
+      View members, send Telegram messages,
       and verify Bitcoin deposits.
     </div>
 
@@ -671,7 +651,6 @@ select{width:100%;padding:14px;border:1px solid #52626d;border-radius:10px;backg
   <div class="admin-buttons section-gap" aria-label="Admin pages">
     <button type="button" class="btn-small" data-admin-page="messages">MESSAGES</button>
     <button type="button" class="btn-small btn-blue" data-admin-page="deposits">DEPOSITS</button>
-    <button type="button" class="btn-small btn-blue" data-admin-page="requests">PROFILE SEARCHES</button>
     <button type="button" class="btn-small btn-blue" data-admin-page="withdrawals">WITHDRAWALS & BALANCES</button>
   </div>
   <div id="admin-page-withdrawals" class="section-gap" hidden>
@@ -829,49 +808,6 @@ select{width:100%;padding:14px;border:1px solid #52626d;border-radius:10px;backg
     ></div>
 
   </form>
-
-
-  </div>
-  <div id="admin-page-requests" class="section-gap" hidden>
-  <!-- PROFILE SEARCH QUEUE -->
-  <div class="card-head section-gap">
-
-    <h2>
-      PROFILE SEARCH QUEUE
-    </h2>
-
-    <span
-      class="pill"
-      id="characterQueueCount"
-    >
-      0 pending
-    </span>
-
-  </div>
-
-
-  <button
-    id="refreshCharacterQueueBtn"
-    class="btn-small btn-blue"
-    type="button"
-  >
-    REFRESH REQUESTS
-  </button>
-
-
-  <div
-    id="characterQueueStatus"
-    class="status"
-    role="status"
-    aria-live="polite"
-  ></div>
-
-
-  <div id="characterQueue">
-    <div class="empty">
-      Loading requests…
-    </div>
-  </div>
 
 
   </div>
@@ -1947,112 +1883,6 @@ async function creditAdminDeposit(
 }
 
 
-/* Bank Job request and approval flow */
-let characterSubmitting = false;
-let characterDecisionBusy = false;
-let characterQueueLoading = false;
-const approvalDrafts = new Map();
-function bankJobDetails(r) {
-  return `<div class="admin-name">${esc(r.character.alias || r.character.name)}</div>
-    <div class="row">Fictional character: ${esc(r.character.name)}</div>
-    <div class="row">Player ID: ${esc(r.player_id)}</div>
-    <div class="row">Fictional birthday: ${esc(r.character.fictional_birthday)}</div>
-    ${r.character.state ? `<div class="row">State of character: ${esc(r.character.state)}</div>` : ''}
-    <div class="row">Role: ${esc(r.character.role)}</div>`;
-}
-async function loadCharacterHistory() {
-  if (!currentUser) return;
-  try {
-    const data = await api('/api/bank-job/requests');
-    $('characterHistory').innerHTML = data.requests.length ? data.requests.map(r => `
-      <div class="request-item"><b>Profile Search #${Number(r.id)} — ${esc(r.status)}</b>
-      ${bankJobDetails(r)}<div class="row">Charged: $${(r.charged_cents/100).toFixed(2)}</div>
-      ${r.approval_note ? `<div class="approval-note"><b>Admin note</b>\n${esc(r.approval_note)}</div>` : '<p>Waiting for admin review.</p>'}</div>`).join('') : '<p>No profile searches yet.</p>';
-  } catch(e) { $('characterHistory').textContent = e.message; }
-}
-async function loadCharacterQueue() {
-  if (!adminEnabled || characterQueueLoading || characterDecisionBusy || $('characterQueue').contains(document.activeElement)) return;
-  characterQueueLoading = true;
-  try {
-    const data = await api('/api/admin/bank-job/requests');
-    $('characterQueueCount').textContent = `${data.total} pending`;
-    $('characterQueue').innerHTML = data.requests.length ? data.requests.map(r => `
-      <div class="admin-request"><b>Profile Search #${Number(r.id)}</b>${bankJobDetails(r)}
-      <div class="admin-meta">From: ${esc(r.first_name || 'Member')}${r.username ? ' (@'+esc(r.username)+')' : ''} · Balance: $${(r.balance_cents/100).toFixed(2)}</div>
-      <label for="approval-${Number(r.id)}">Approval message — fictional character details</label>
-      <textarea id="approval-${Number(r.id)}" data-approval-note="${Number(r.id)}" maxlength="1500" placeholder="Write the character details or mission note for this requester…">${esc(approvalDrafts.get(r.id) || '')}</textarea>
-      <div class="admin-buttons">
-      <button type="button" class="btn-small" data-bank-job="${Number(r.id)}" data-decision="approved">APPROVE & SEND · CHARGE $13</button>
-      <button type="button" class="btn-small btn-red" data-bank-job="${Number(r.id)}" data-decision="declined">DECLINE & SEND · NO CHARGE</button>
-      </div></div>`).join('') : '<p>No pending profile searches.</p>';
-  } catch(e) { $('characterQueueStatus').textContent = e.message; }
-  finally { characterQueueLoading = false; }
-}
-$('characterQueue').addEventListener('input', e => {
-  if (e.target.matches('[data-approval-note]')) approvalDrafts.set(Number(e.target.dataset.approvalNote), e.target.value);
-});
-let matchedProfileAlias = null;
-['profileAlias','profileBirthYear','profileState'].forEach(id => $(id).addEventListener('input', () => { matchedProfileAlias = null; $('aliasSearchResult').textContent = ''; }));
-$('characterRequestForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  if (characterSubmitting || !currentUser) return;
-  const alias = $('profileAlias').value.trim();
-  const birthYear = $('profileBirthYear').value.trim(), state = $('profileState').value.trim();
-  if (!alias || !/^\d{4}$/.test(birthYear) || !state) return;
-  characterSubmitting = true; $('submitCharacterBtn').disabled = true;
-  matchedProfileAlias = null; $('aliasSearchResult').textContent = '';
-  $('characterStatus').textContent = 'Searching Bank Job profiles…';
-  try {
-    const data = await api('/api/bank-job/profiles/search?'+new URLSearchParams({name:alias,birth_year:birthYear,state}));
-    if ($('profileAlias').value.trim() !== alias || $('profileBirthYear').value.trim() !== birthYear || $('profileState').value.trim() !== state) return;
-    matchedProfileAlias = data.profile.alias;
-    $('aliasSearchResult').innerHTML = `<div class="request-item"><b>${esc(data.profile.alias)}</b>
-      <div class="row">Fictional character: ${esc(data.profile.name)}</div>
-      <div class="row">Birth year of character: ${esc(data.profile.fictional_birthday.slice(0,4))}</div>
-      <div class="row">State of character: ${esc(data.profile.state)}</div>
-      <div class="row">Role: ${esc(data.profile.role)}</div>
-      <p class="help">Submit this match for admin approval and an approval note. Your wallet is charged $13.00 only if approved.</p>
-      <button id="submitProfileMatch" type="button">SUBMIT FOR APPROVAL · $13 ON APPROVAL</button></div>`;
-    $('characterStatus').textContent = 'Profile found. No charge made.';
-  } catch(e) { $('characterStatus').textContent = e.message; }
-  finally { characterSubmitting = false; $('submitCharacterBtn').disabled = false; }
-});
-$('aliasSearchResult').addEventListener('click', async e => {
-  const button = e.target.closest('#submitProfileMatch');
-  if (!button || characterSubmitting || !matchedProfileAlias) return;
-  const alias = matchedProfileAlias;
-  if (!window.confirm(`Submit the fictional Bank Job profile ${alias} and authorize a $13.00 wallet charge only on admin approval?`)) return;
-  characterSubmitting = true; button.disabled = true;
-  try {
-    const data = await api('/api/bank-job/requests', {method:'POST',body:JSON.stringify({alias,agreed_price_cents:1300})});
-    $('characterStatus').textContent = data.already_pending ? 'This alias already has a pending search. No charge made.' : `Profile Search #${data.request.id} submitted. No charge yet; $13.00 is charged on approval.`;
-    await Promise.all([loadCharacterHistory(),loadCharacterQueue()]);
-  } catch(e) { $('characterStatus').textContent = e.message; }
-  finally { characterSubmitting = false; button.disabled = false; }
-});
-$('refreshCharacterQueueBtn').addEventListener('click', loadCharacterQueue);
-$('characterQueue').addEventListener('click', async e => {
-  const button = e.target.closest('[data-bank-job]');
-  if (!button || !adminEnabled || characterDecisionBusy) return;
-  const id = Number(button.dataset.bankJob), decision = button.dataset.decision;
-  const note = $(`approval-${id}`).value.trim();
-  if (!note) { $('characterQueueStatus').textContent = 'Write a message for the requester first.'; return; }
-  if (!window.confirm(`${decision === 'approved' ? 'Approve and charge $13.00' : 'Decline without charging'} request #${id}, and send this note to its requester?\n\n${note}`)) return;
-  characterDecisionBusy = true;
-  const buttons = Array.from($('characterQueue').querySelectorAll('button'));
-  buttons.forEach(b => b.disabled = true);
-  try {
-    const data = await api(`/api/admin/bank-job/requests/${id}/decision`, {method:'POST',body:JSON.stringify({status:decision,note})});
-    approvalDrafts.delete(id);
-    $('characterQueueStatus').textContent = data.already_processed ? 'Already saved. No duplicate charge.' : `Request ${data.status}. Note saved for the requester. ${data.notification_sent ? 'Telegram notification sent.' : 'Telegram delivery unconfirmed; the note remains available in their request history.'}`;
-    if ($('characterQueue').contains(document.activeElement)) document.activeElement.blur();
-  } catch(e) { $('characterQueueStatus').textContent = e.message; }
-  finally {
-    characterDecisionBusy = false; buttons.forEach(b => b.disabled = false);
-    await Promise.all([loadCharacterQueue(),loadCharacterHistory(),loadWallet(),loadAdminMembers()]);
-  }
-});
-
 /* Admin inbox and pages */
 let inboxPage = 1, inboxLoading = false, conversationMember = null, oldestMessageId = 0;
 async function loadInbox(page = inboxPage) {
@@ -2133,10 +1963,9 @@ $('inboxNext').addEventListener('click', () => loadInbox(inboxPage+1));
 $('refreshDepositsAdmin').addEventListener('click', loadAdminDeposits);
 document.querySelectorAll('[data-admin-page]').forEach(button => button.addEventListener('click', () => {
   document.querySelectorAll('[data-admin-page]').forEach(b => b.classList.toggle('btn-blue', b !== button));
-  ['messages','deposits','requests','withdrawals'].forEach(page => $('admin-page-'+page).hidden = page !== button.dataset.adminPage);
+  ['messages','deposits','withdrawals'].forEach(page => $('admin-page-'+page).hidden = page !== button.dataset.adminPage);
   if (button.dataset.adminPage === 'messages') loadInbox();
   if (button.dataset.adminPage === 'deposits') loadAdminDeposits();
-  if (button.dataset.adminPage === 'requests') loadCharacterQueue();
   if (button.dataset.adminPage === 'withdrawals') { loadWithdrawalMembers(); loadAdminWithdrawals(); }
 }));
 
@@ -2535,8 +2364,6 @@ async function startApp() {
     loadTransfers(),
     loadPaymentRequests(),
     loadDeposits(),
-    loadCharacterHistory(),
-    loadCharacterQueue(),
     loadInbox()
   ]);
 
@@ -2559,8 +2386,6 @@ setInterval(
     loadTransfers(),
     loadPaymentRequests(),
       loadDeposits(),
-      loadCharacterHistory(),
-      loadCharacterQueue()
     ]);
 
     if (adminEnabled) {
@@ -2582,6 +2407,7 @@ setInterval(
 
 </body>
 </html>
+
 
 
 
