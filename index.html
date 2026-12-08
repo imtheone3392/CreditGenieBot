@@ -980,6 +980,9 @@ async function loadAdminMembers(
                 >
                   MESSAGE MEMBER
                 </button>
+                <span class="profile-tag">${member.removed?'Removed':'Active'}</span>
+                ${member.protected?'<span class="profile-tag">Admin</span>':`<button type="button" class="btn-small ${member.removed?'btn-blue':'btn-red'}" data-moderate-member="${Number(member.id)}" data-access-action="${member.removed?'restore':'remove'}">${member.removed?'RESTORE ACCESS':'REMOVE USER'}</button>`}
+
 
               </div>
 
@@ -1399,6 +1402,9 @@ $('groupMessageForm').onsubmit=async e=>{e.preventDefault();if(!activeChat||chat
 $('leaveGroup').onclick=async()=>{if(!activeChat||chatBusy)return;const owner=activeChat.owner_id===currentUser.member_id;if(!confirm(owner?'Delete this group and its message history for everyone?':'Leave this group?'))return;try{await api('/api/groups/'+activeChat.id+(owner?'':'/membership'),{method:'DELETE'});activeChat=null;chatDraft=null;$('groupChat').hidden=true;await loadGroups();}catch(e){$('groupStatus').textContent=e.message;}};
 setInterval(()=>{if(currentUser&&!document.hidden){loadGroups();if(activeChat&&!chatBefore&&!chatBusy)loadChatMessages();}},6000);
 
+
+$('membersList').addEventListener('click',async e=>{const b=e.target.closest('[data-moderate-member]');if(!b)return;const action=b.dataset.accessAction;const reason=prompt((action==='remove'?'Remove this member from the platform? Their profile will be hidden and access blocked.':'Restore this member’s access? Their profile stays private until they publish it again.')+' Enter a reason:');if(!reason?.trim())return;if(action==='remove'&&!confirm('Confirm removal of Member #'+b.dataset.moderateMember+'?'))return;b.disabled=true;try{await api('/api/admin/members/'+b.dataset.moderateMember+'/access',{method:'POST',body:JSON.stringify({action,reason})});$('membersStatus').textContent=action==='remove'?'Member removed. Platform access is blocked.':'Member access restored.';await loadAdminMembers();}catch(err){$('membersStatus').textContent=err.message;}finally{b.disabled=false;}});
+
 async function startApp(){await loadMe();if(currentUser){await loadMySocialPage();await loadGroups();}}
 startApp();
 setInterval(()=>{if(adminEnabled)Promise.all([loadAdminMembers(),loadInbox()]);},10000);
@@ -1406,6 +1412,7 @@ setInterval(()=>{if(adminEnabled)Promise.all([loadAdminMembers(),loadInbox()]);}
 
 </body>
 </html>
+
 
 
 
