@@ -9,7 +9,6 @@ import logging
 import time
 import uuid
 from pathlib import Path
-from btc_address import normalize_btc_address
 from typing import Literal
 
 from datetime import datetime, timezone
@@ -63,10 +62,6 @@ DB_PATH = os.getenv(
 if DB_PATH.startswith("VALUE") and DB_PATH[5:].strip() == "/var/data/creditgenie.db":
     DB_PATH = "/var/data/creditgenie.db"
 
-BTC_DEPOSIT_ADDRESS = os.getenv(
-    "BTC_DEPOSIT_ADDRESS",
-    ""
-).strip()
 
 SUPPORT_USERNAME = os.getenv(
     "SUPPORT_USERNAME",
@@ -185,34 +180,6 @@ def init_db():
                 updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS withdrawals(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL REFERENCES users(id),
-                request_id TEXT NOT NULL UNIQUE,
-                amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
-                btc_satoshis INTEGER NOT NULL CHECK(btc_satoshis>0),
-                status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN ('requested','accepted','approved','paid','declined','rejected','canceled')),
-                btc_address TEXT,
-                request_note TEXT NOT NULL DEFAULT '',
-                approval_note TEXT NOT NULL DEFAULT '',
-                resolution_note TEXT NOT NULL DEFAULT '',
-                txid TEXT,
-                created_by INTEGER NOT NULL,
-                reviewed_by INTEGER,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_withdrawals_user ON withdrawals(user_id,id DESC);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_withdrawal ON withdrawals(user_id)
-                WHERE status IN ('requested','accepted','approved');
-            CREATE TABLE IF NOT EXISTS withdrawal_events(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                withdrawal_id INTEGER NOT NULL REFERENCES withdrawals(id),
-                actor_telegram_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS member_messages(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL REFERENCES users(id),
@@ -234,71 +201,14 @@ def init_db():
                 created_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS wallet_transfers(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                sender_id INTEGER NOT NULL REFERENCES users(id),
-                recipient_id INTEGER NOT NULL REFERENCES users(id),
-                request_id TEXT NOT NULL,
-                amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
-                created_at TEXT NOT NULL,
-                CHECK(sender_id<>recipient_id),
-                UNIQUE(sender_id,request_id)
-            );
-            CREATE TABLE IF NOT EXISTS payment_requests(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                requester_id INTEGER NOT NULL REFERENCES users(id),
-                payer_id INTEGER NOT NULL REFERENCES users(id),
-                request_id TEXT NOT NULL,
-                amount_cents INTEGER NOT NULL CHECK(amount_cents>0),
-                status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','paid','declined','canceled')),
-                transfer_id INTEGER REFERENCES wallet_transfers(id),
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                CHECK(requester_id<>payer_id),
-                UNIQUE(requester_id,request_id)
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_request_pending ON payment_requests(requester_id,payer_id) WHERE status='pending';
-            CREATE INDEX IF NOT EXISTS idx_payment_request_payer ON payment_requests(payer_id,id DESC);
-            CREATE INDEX IF NOT EXISTS idx_payment_request_requester ON payment_requests(requester_id,id DESC);
-            CREATE INDEX IF NOT EXISTS idx_transfers_sender ON wallet_transfers(sender_id,id DESC);
-            CREATE INDEX IF NOT EXISTS idx_transfers_recipient ON wallet_transfers(recipient_id,id DESC);
 
 
 
 
-            CREATE TABLE IF NOT EXISTS bitcoin_deposits(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                user_id INTEGER NOT NULL,
-
-                txid TEXT NOT NULL UNIQUE,
-
-                amount_cents INTEGER NOT NULL DEFAULT 0,
-
-                status TEXT NOT NULL DEFAULT 'pending',
-
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-
-                FOREIGN KEY(user_id)
-                REFERENCES users(id)
-            );
 
 
 
-            CREATE INDEX IF NOT EXISTS
-            idx_bitcoin_deposits_user
-            ON bitcoin_deposits(
-                user_id,
-                id DESC
-            );
 
-            CREATE INDEX IF NOT EXISTS
-            idx_bitcoin_deposits_status
-            ON bitcoin_deposits(
-                status,
-                id ASC
-            );
             """
         )
 
@@ -306,14 +216,6 @@ def init_db():
         message_columns = {row['name'] for row in con.execute('PRAGMA table_info(member_messages)')}
         if 'attachment_json' not in message_columns:
             con.execute("ALTER TABLE member_messages ADD COLUMN attachment_json TEXT")
-        columns = {row["name"] for row in con.execute("PRAGMA table_info(bitcoin_deposits)")}
-        if "requested_amount_cents" not in columns:
-            con.execute("ALTER TABLE bitcoin_deposits ADD COLUMN requested_amount_cents INTEGER")
-
-        transfer_columns = {row['name'] for row in con.execute('PRAGMA table_info(wallet_transfers)')}
-        if 'fee_cents' not in transfer_columns:
-            con.execute('ALTER TABLE wallet_transfers ADD COLUMN fee_cents INTEGER NOT NULL DEFAULT 0 CHECK(fee_cents>=0)')
-
 # -------------------------------------------------
 # TELEGRAM MINI APP AUTH
 # -------------------------------------------------
@@ -516,26 +418,6 @@ def get_or_create_user(
 # -------------------------------------------------
 
 
-class BitcoinDepositRequest(BaseModel):
-    model_config = {"extra": "forbid"}
-    amount_cents: int = Field(strict=True, gt=0, le=1000000)
-    request_id: uuid.UUID
-
-
-class CreditDepositRequest(
-    BaseModel
-):
-
-    deposit_id: int = Field(
-        gt=0
-    )
-
-    amount_cents: int = Field(
-        gt=0,
-        le=1000000
-    )
-
-
 # -------------------------------------------------
 # TELEGRAM /start
 # -------------------------------------------------
@@ -572,7 +454,7 @@ async def start(
     await update.message.reply_text(
         "🧞 CreditGenie\n\n"
         "Open the Mini App to manage "
-        "your balance and deposits.",
+        "your profile and community.",
         reply_markup=keyboard
     )
 
@@ -587,10 +469,9 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     with db() as con:
         users = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        deposits = con.execute("SELECT COUNT(*) FROM bitcoin_deposits WHERE status='pending'").fetchone()[0]
     await update.message.reply_text(
-        f"🛠 CreditGenie Admin\n\nMembers: {users}\nPending deposits: {deposits}\n\n"
-        "Open the Mini App's Admin Control Center to view members, send individual messages, and review deposits."
+        f"🛠 CreditGenie Admin\n\nMembers: {users}\n\n"
+        "Open the Mini App's Admin Control Center to view members, send individual messages, and manage the community."
     )
 
 
@@ -729,15 +610,6 @@ async def me(
         "first_name":
             user["first_name"],
 
-        "balance":
-            money(
-                user["balance_cents"]
-            ),
-
-        "balance_cents":
-            user["balance_cents"],
-
-
         "support":
             SUPPORT_USERNAME,
 
@@ -757,402 +629,23 @@ async def me(
 # WALLET
 # -------------------------------------------------
 
-@api.get("/api/wallet")
-async def wallet(
-    x_telegram_init_data: str = Header(
-        default=""
-    )
-):
-
-    tg = verify_init_data(
-        x_telegram_init_data
-    )
-
-    user = get_or_create_user(
-        tg
-    )
-
-    return {
-        "ok": True,
-
-        "balance":
-            money(
-                user["balance_cents"]
-            ),
-
-        "balance_cents":
-            user["balance_cents"],
-
-        "deposit_address": BTC_DEPOSIT_ADDRESS if has_pending_deposit(user["id"]) else "",
-
-    }
-
-
-# -------------------------------------------------
-# CREATE DEPOSIT REQUEST
-# -------------------------------------------------
-
-def has_pending_deposit(user_id):
-    with db() as con:
-        return con.execute("SELECT 1 FROM bitcoin_deposits WHERE user_id=? AND status='pending' LIMIT 1", (user_id,)).fetchone() is not None
-
-
-@api.post("/api/deposit")
-async def submit_bitcoin_deposit(req: BitcoinDepositRequest, x_telegram_init_data: str = Header(default="")):
-    tg = verify_init_data(x_telegram_init_data)
-    user = get_or_create_user(tg)
-    if not BTC_DEPOSIT_ADDRESS:
-        raise HTTPException(status_code=503, detail="Bitcoin deposits are not configured yet.")
-    # Internal request marker preserves legacy NOT NULL/UNIQUE txid schema.
-    marker = f"request:{user['id']}:{req.request_id}"
-    with db() as con:
-        con.execute("BEGIN IMMEDIATE")
-        existing = con.execute("SELECT * FROM bitcoin_deposits WHERE txid=?", (marker,)).fetchone()
-        if existing:
-            if existing["requested_amount_cents"] != req.amount_cents:
-                raise HTTPException(status_code=409, detail="This request was already saved with a different amount.")
-            deposit_id, status = existing["id"], existing["status"]
-        else:
-            cur = con.execute("""INSERT INTO bitcoin_deposits
-                (user_id,txid,requested_amount_cents,amount_cents,status,created_at,updated_at)
-                VALUES(?,?,?,0,'pending',?,?)""",
-                (user["id"],marker,req.amount_cents,now_iso(),now_iso()))
-            deposit_id, status = cur.lastrowid, "pending"
-    return {"ok": True, "deposit_id": deposit_id, "status": status,
-            "requested_amount_cents": req.amount_cents, "deposit_address": BTC_DEPOSIT_ADDRESS,
-            "message": "Deposit request saved. Your balance is credited only after admin verifies receipt."}
-
-
-# -------------------------------------------------
-# USER DEPOSIT HISTORY
-# -------------------------------------------------
-
-@api.get("/api/deposits")
-async def my_bitcoin_deposits(
-    x_telegram_init_data: str = Header(
-        default=""
-    )
-):
-
-    tg = verify_init_data(
-        x_telegram_init_data
-    )
-
-    user = get_or_create_user(
-        tg
-    )
-
-    with db() as con:
-
-        rows = con.execute(
-            """
-            SELECT
-                id,
-                txid,
-                requested_amount_cents,
-                amount_cents,
-                status,
-                created_at,
-                updated_at
-
-            FROM bitcoin_deposits
-
-            WHERE user_id=?
-
-            ORDER BY id DESC
-
-            LIMIT 25
-            """,
-            (
-                user["id"],
-            )
-        ).fetchall()
-
-    return {
-        "ok": True,
-
-        "deposits": [
-            {
-                **dict(row),
-                "txid": None if row["txid"].startswith("request:") else row["txid"],
-
-                "amount":
-                    money(
-                        row[
-                            "amount_cents"
-                        ]
-                    )
-            }
-
-            for row in rows
-        ]
-    }
-
-
-# =================================================
-# ADMIN MINI APP API
-# =================================================
-
-
-# -------------------------------------------------
-# ADMIN STATS
-# -------------------------------------------------
-
 @api.get("/api/admin/stats")
 async def admin_stats(x_telegram_init_data: str = Header(default="")):
     require_admin(x_telegram_init_data)
     with db() as con:
         users = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        pending_deposits = con.execute("SELECT COUNT(*) FROM bitcoin_deposits WHERE status='pending'").fetchone()[0]
-    return {"ok": True, "users": users, "pending_deposits": pending_deposits}
+    return {"ok": True, "users": users}
 
 
 # -------------------------------------------------
 # ADMIN BITCOIN DEPOSIT QUEUE
 # -------------------------------------------------
 
-@api.get("/api/admin/deposits")
-async def admin_deposits(
-    x_telegram_init_data: str = Header(
-        default=""
-    )
-):
-
-    require_admin(
-        x_telegram_init_data
-    )
-
-    with db() as con:
-
-        rows = con.execute(
-            """
-            SELECT
-                d.id,
-                d.txid,
-                d.user_id,
-                d.requested_amount_cents,
-                d.amount_cents,
-                d.status,
-                d.created_at,
-                d.updated_at,
-
-                u.telegram_id,
-                u.first_name,
-                u.username
-
-            FROM bitcoin_deposits d
-
-            JOIN users u
-                ON u.id=d.user_id
-
-            WHERE d.status='pending'
-
-            ORDER BY
-                d.created_at ASC,
-                d.id ASC
-            """
-        ).fetchall()
-
-    return {
-        "ok": True,
-
-        "count":
-            len(rows),
-
-        "deposits": [
-            {
-                **dict(row),
-                "txid": None if row["txid"].startswith("request:") else row["txid"],
-
-                "amount":
-                    money(
-                        row[
-                            "amount_cents"
-                        ]
-                    )
-            }
-
-            for row in rows
-        ]
-    }
-
-
-# -------------------------------------------------
-# ADMIN CREDIT DEPOSIT
-# -------------------------------------------------
-
-@api.post(
-    "/api/admin/credit-deposit"
-)
-async def credit_deposit(
-    req: CreditDepositRequest,
-
-    x_telegram_init_data: str = Header(
-        default=""
-    )
-):
-
-    admin_tg = require_admin(
-        x_telegram_init_data
-    )
-
-    with db() as con:
-
-        con.execute("BEGIN IMMEDIATE")
-
-        deposit = con.execute(
-            """
-            SELECT
-                d.*,
-                u.telegram_id
-
-            FROM bitcoin_deposits d
-
-            JOIN users u
-                ON u.id=d.user_id
-
-            WHERE d.id=?
-            """,
-            (
-                req.deposit_id,
-            )
-        ).fetchone()
-
-        if not deposit:
-
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    "Deposit not found."
-                )
-            )
-
-        if (
-            deposit["status"]
-            !=
-            "pending"
-        ):
-
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Deposit has already "
-                    "been processed."
-                )
-            )
-
-        con.execute(
-            """
-            UPDATE users
-
-            SET balance_cents =
-                balance_cents + ?
-
-            WHERE id=?
-            """,
-            (
-                req.amount_cents,
-                deposit["user_id"]
-            )
-        )
-
-        con.execute(
-            """
-            UPDATE bitcoin_deposits
-
-            SET
-                amount_cents=?,
-                status='credited',
-                updated_at=?
-
-            WHERE
-                id=?
-                AND status='pending'
-            """,
-            (
-                req.amount_cents,
-                now_iso(),
-                req.deposit_id
-            )
-        )
-
-        updated_user = con.execute(
-            """
-            SELECT balance_cents
-            FROM users
-            WHERE id=?
-            """,
-            (
-                deposit["user_id"],
-            )
-        ).fetchone()
-
-    try:
-
-        await telegram_bot.bot.send_message(
-            chat_id=deposit[
-                "telegram_id"
-            ],
-
-            text=(
-                "₿ Bitcoin Deposit Credited\n\n"
-
-                f"Amount credited: "
-                f"{money(req.amount_cents)}\n"
-
-                f"New balance: "
-                f"{money(updated_user['balance_cents'])}\n\n"
-
-                "Open CreditGenie to continue."
-            )
-        )
-
-    except Exception as exc:
-
-        logger.warning(
-            "Could not notify user for deposit %s (%s)",
-            req.deposit_id,
-            type(exc).__name__
-        )
-
-    logger.info(
-        "Deposit %s credited by admin %s",
-        req.deposit_id,
-        admin_tg.get("id")
-    )
-
-    return {
-        "ok": True,
-
-        "deposit_id":
-            req.deposit_id,
-
-        "status":
-            "credited",
-
-        "credited":
-            money(
-                req.amount_cents
-            ),
-
-        "balance":
-            money(
-                updated_user[
-                    "balance_cents"
-                ]
-            )
-    }
-
-
-# Admin-only member directory and individual Telegram messages.
 class MemberResponse(BaseModel):
     id: int
     first_name: str | None
     username: str | None
-    balance_cents: int
-    balance: str
     joined_at: str
-    reserved_cents: int = 0
 
 
 class MembersResponse(BaseModel):
@@ -1193,13 +686,12 @@ async def admin_members(
     with db() as con:
         total = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         rows = con.execute(
-            "SELECT u.id, u.first_name, u.username, u.balance_cents, u.created_at AS joined_at, "
-            "COALESCE((SELECT SUM(w.amount_cents) FROM withdrawals w WHERE w.user_id=u.id AND w.status IN ('accepted','approved')),0) AS reserved_cents "
+            "SELECT u.id, u.first_name, u.username, u.created_at AS joined_at "
             "FROM users u ORDER BY u.id DESC LIMIT ? OFFSET ?",
             (page_size, (page - 1) * page_size),
         ).fetchall()
     return {
-        "members": [{**dict(row), "balance": money(row["balance_cents"])} for row in rows],
+        "members": [dict(row) for row in rows],
         "total": total, "page": page, "page_size": page_size,
     }
 
@@ -1344,365 +836,9 @@ async def read_conversation(member_id: int, req: ReadMessages, x_telegram_init_d
 @api.middleware('http')
 async def private_response_no_cache(request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith(('/api/withdrawals', '/api/admin/withdrawals', '/api/admin/members')):
+    if request.url.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store'
     return response
-
-
-# Member-to-member payments move existing confirmed USD balance, never create funds.
-MAX_WALLET_CENTS = 9007199254740991
-TRANSFER_FEE_CENTS = 500
-
-
-class WalletTransferInput(BaseModel):
-    agreed_fee_cents: int | None = Field(default=None,strict=True,ge=0,le=MAX_WALLET_CENTS)
-    model_config = {"extra": "forbid"}
-    recipient_id: int = Field(strict=True, ge=1, le=MAX_WALLET_CENTS)
-    amount_cents: int = Field(strict=True, ge=1, le=MAX_WALLET_CENTS)
-    request_id: uuid.UUID
-
-
-@api.get('/api/transfers/recipient/{member_id}')
-async def transfer_recipient(member_id: int, x_telegram_init_data: str = Header(default='')):
-    user = get_or_create_user(verify_init_data(x_telegram_init_data))
-    if member_id == user['id']:
-        raise HTTPException(422, 'Choose another member. You cannot send to yourself.')
-    with db() as con:
-        row = con.execute('SELECT id,first_name FROM users WHERE id=?', (member_id,)).fetchone() if 0 < member_id <= MAX_WALLET_CENTS else None
-    if not row:
-        raise HTTPException(404, 'Member not found. Ask the recipient for their Member ID.')
-    return {'member_id': row['id'], 'first_name': row['first_name'] or 'Member'}
-
-
-@api.post('/api/transfers')
-async def send_wallet_transfer(req: WalletTransferInput, x_telegram_init_data: str = Header(default='')):
-    user = get_or_create_user(verify_init_data(x_telegram_init_data))
-    if req.recipient_id == user['id']:
-        raise HTTPException(422, 'You cannot send to yourself.')
-    with db() as con:
-        con.execute('BEGIN IMMEDIATE')
-        existing = con.execute('SELECT * FROM wallet_transfers WHERE sender_id=? AND request_id=?',
-                               (user['id'],str(req.request_id))).fetchone()
-        if existing:
-            if existing['recipient_id'] != req.recipient_id or existing['amount_cents'] != req.amount_cents:
-                raise HTTPException(409, 'This payment reference was already used for different details.')
-            return {'ok': True, 'already_processed': True, 'transfer': dict(existing)}
-        if req.agreed_fee_cents != TRANSFER_FEE_CENTS:
-            raise HTTPException(409, 'Reopen the app and confirm the $5.00 merchant fee before sending.')
-        row = commit_wallet_transfer(con,user['id'],req.recipient_id,req.amount_cents,str(req.request_id))
-    return {'ok': True, 'already_processed': False, 'transfer': dict(row)}
-
-
-@api.get('/api/transfers')
-async def wallet_transfer_history(page: int = Query(default=1, ge=1, le=1000000), x_telegram_init_data: str = Header(default='')):
-    user = get_or_create_user(verify_init_data(x_telegram_init_data))
-    with db() as con:
-        rows = con.execute('SELECT * FROM wallet_transfers WHERE sender_id=? OR recipient_id=? ORDER BY id DESC LIMIT 25 OFFSET ?',
-                           (user['id'],user['id'],(page-1)*25)).fetchall()
-        total = con.execute('SELECT COUNT(*) FROM wallet_transfers WHERE sender_id=? OR recipient_id=?', (user['id'],user['id'])).fetchone()[0]
-    return {'transfers': [{'id': r['id'], 'direction': 'sent' if r['sender_id']==user['id'] else 'received',
-             'member_id': r['recipient_id'] if r['sender_id']==user['id'] else r['sender_id'],
-             'amount_cents': r['amount_cents'], 'fee_cents': r['fee_cents'], 'total_debit_cents': r['amount_cents']+r['fee_cents'], 'created_at': r['created_at']} for r in rows], 'page': page, 'total': total}
-
-
-def commit_wallet_transfer(con, sender_id, recipient_id, amount_cents, request_id):
-    # Caller owns the immediate transaction, so balance updates and all receipts commit together.
-    total_debit = amount_cents + TRANSFER_FEE_CENTS
-    if total_debit > MAX_WALLET_CENTS:
-        raise HTTPException(422, 'Payment plus fee exceeds the supported amount.')
-    recipient = con.execute('SELECT id,balance_cents FROM users WHERE id=?', (recipient_id,)).fetchone()
-    if not recipient:
-        raise HTTPException(404, 'Recipient is no longer available.')
-    if recipient['balance_cents'] > MAX_WALLET_CENTS - amount_cents:
-        raise HTTPException(409, 'The recipient cannot receive this amount.')
-    debited = con.execute('UPDATE users SET balance_cents=balance_cents-? WHERE id=? AND balance_cents>=?',
-                          (total_debit,sender_id,total_debit))
-    if debited.rowcount != 1:
-        raise HTTPException(409, 'Insufficient available balance for the payment plus the $5.00 merchant fee. Pending deposits cannot be sent.')
-    con.execute('UPDATE users SET balance_cents=balance_cents+? WHERE id=?', (amount_cents,recipient_id))
-    cur = con.execute('INSERT INTO wallet_transfers(sender_id,recipient_id,request_id,amount_cents,fee_cents,created_at) VALUES(?,?,?,?,?,?)',
-                      (sender_id,recipient_id,request_id,amount_cents,TRANSFER_FEE_CENTS,now_iso()))
-    row = con.execute('SELECT * FROM wallet_transfers WHERE id=?', (cur.lastrowid,)).fetchone()
-    return row
-
-
-def payment_member(row):
-    return {'member_id': row['id'], 'first_name': row['first_name'] or 'Member', 'username': row['username'] or ''}
-
-
-@api.get('/api/payment-members')
-async def payment_members(search: str = Query(default='', max_length=64), page: int = Query(default=1, ge=1, le=1000000), x_telegram_init_data: str = Header(default='')):
-    get_or_create_user(verify_init_data(x_telegram_init_data))
-    query=search.strip().lstrip('@').lower()
-    with db() as con:
-        where="instr(lower(COALESCE(username,'')),?)>0 OR instr(lower(COALESCE(first_name,'')),?)>0 OR CAST(id AS TEXT)=?"
-        args=(query,query,query)
-        rows=con.execute('SELECT id,first_name,username FROM users WHERE '+where+' ORDER BY id LIMIT 25 OFFSET ?',(*args,(page-1)*25)).fetchall()
-        total=con.execute('SELECT COUNT(*) FROM users WHERE '+where,args).fetchone()[0]
-    return {'members':[payment_member(r) for r in rows],'page':page,'total':total}
-
-
-@api.get('/api/transfers/resolve')
-async def resolve_payment_username(username: str = Query(min_length=1,max_length=64), x_telegram_init_data: str = Header(default='')):
-    user=get_or_create_user(verify_init_data(x_telegram_init_data))
-    name=username.strip().lstrip('@')
-    with db() as con:
-        rows=con.execute('SELECT id,first_name,username FROM users WHERE lower(username)=lower(?) LIMIT 2',(name,)).fetchall()
-    if not rows: raise HTTPException(404,'Username not found. Ask the member to open the app or use their Member ID.')
-    if len(rows)>1: raise HTTPException(409,'This username matches multiple saved accounts. Use the recipient’s Member ID.')
-    if rows[0]['id']==user['id']: raise HTTPException(422,'Choose another member.')
-    return payment_member(rows[0])
-
-
-class PaymentRequestInput(BaseModel):
-    model_config = {'extra':'forbid'}
-    payer_id: int = Field(strict=True,ge=1,le=MAX_WALLET_CENTS)
-    amount_cents: int = Field(strict=True,ge=1,le=MAX_WALLET_CENTS)
-    request_id: uuid.UUID
-
-
-class PaymentRequestDecision(BaseModel):
-    agreed_fee_cents: int | None = Field(default=None,strict=True,ge=0,le=MAX_WALLET_CENTS)
-    model_config = {'extra':'forbid'}
-    action: Literal['pay','decline','cancel']
-
-
-@api.post('/api/payment-requests')
-async def create_payment_request(req: PaymentRequestInput,x_telegram_init_data: str = Header(default='')):
-    user=get_or_create_user(verify_init_data(x_telegram_init_data))
-    if req.payer_id==user['id']: raise HTTPException(422,'You cannot request money from yourself.')
-    with db() as con:
-        con.execute('BEGIN IMMEDIATE')
-        old=con.execute('SELECT * FROM payment_requests WHERE requester_id=? AND request_id=?',(user['id'],str(req.request_id))).fetchone()
-        if old:
-            if old['payer_id']!=req.payer_id or old['amount_cents']!=req.amount_cents: raise HTTPException(409,'This request reference already has different details.')
-            return {'ok':True,'already_processed':True,'request':dict(old)}
-        if not con.execute('SELECT id FROM users WHERE id=?',(req.payer_id,)).fetchone(): raise HTTPException(404,'Member not found.')
-        if con.execute("SELECT id FROM payment_requests WHERE requester_id=? AND payer_id=? AND status='pending'",(user['id'],req.payer_id)).fetchone(): raise HTTPException(409,'You already have a pending request to this member. Cancel it before creating another.')
-        stamp=now_iso()
-        cur=con.execute('INSERT INTO payment_requests(requester_id,payer_id,request_id,amount_cents,created_at,updated_at) VALUES(?,?,?,?,?,?)',(user['id'],req.payer_id,str(req.request_id),req.amount_cents,stamp,stamp))
-        row=con.execute('SELECT * FROM payment_requests WHERE id=?',(cur.lastrowid,)).fetchone()
-    return {'ok':True,'already_processed':False,'request':dict(row)}
-
-
-@api.get('/api/payment-requests')
-async def list_payment_requests(page: int = Query(default=1,ge=1,le=1000000),x_telegram_init_data: str = Header(default='')):
-    user=get_or_create_user(verify_init_data(x_telegram_init_data))
-    with db() as con:
-        rows=con.execute('''SELECT p.*, r.first_name AS requester_name,r.username AS requester_username,
-            u.first_name AS payer_name,u.username AS payer_username,t.fee_cents AS paid_fee_cents FROM payment_requests p
-            JOIN users r ON r.id=p.requester_id JOIN users u ON u.id=p.payer_id
-            LEFT JOIN wallet_transfers t ON t.id=p.transfer_id
-            WHERE p.requester_id=? OR p.payer_id=? ORDER BY p.id DESC LIMIT 25 OFFSET ?''',(user['id'],user['id'],(page-1)*25)).fetchall()
-        total=con.execute('SELECT COUNT(*) FROM payment_requests WHERE requester_id=? OR payer_id=?',(user['id'],user['id'])).fetchone()[0]
-    result=[]
-    for row in rows:
-        item=dict(row);item.pop('request_id');item['incoming']=row['payer_id']==user['id']
-        item['fee_cents'] = (row['paid_fee_cents'] or 0) if row['status']=='paid' else TRANSFER_FEE_CENTS if row['status']=='pending' else 0
-        item['total_debit_cents'] = row['amount_cents']+item['fee_cents']
-        result.append(item)
-    return {'requests':result,'page':page,'total':total}
-
-
-@api.post('/api/payment-requests/{request_id}/decision')
-async def decide_payment_request(request_id: int,req: PaymentRequestDecision,x_telegram_init_data: str = Header(default='')):
-    user=get_or_create_user(verify_init_data(x_telegram_init_data))
-    with db() as con:
-        con.execute('BEGIN IMMEDIATE')
-        row=con.execute('SELECT * FROM payment_requests WHERE id=? AND (requester_id=? OR payer_id=?)',(request_id,user['id'],user['id'])).fetchone()
-        if not row: raise HTTPException(404,'Payment request not found.')
-        allowed = row['requester_id'] if req.action=='cancel' else row['payer_id']
-        if allowed!=user['id']: raise HTTPException(403,'Only the requested payer can pay or decline; only the requester can cancel.')
-        status={'pay':'paid','decline':'declined','cancel':'canceled'}[req.action]
-        if row['status']!='pending':
-            if row['status']==status:return {'ok':True,'already_processed':True,'status':status,'transfer_id':row['transfer_id']}
-            raise HTTPException(409,'This payment request is already '+row['status']+'. Refresh requests.')
-        transfer_id=None
-        if req.action=='pay':
-            if req.agreed_fee_cents != TRANSFER_FEE_CENTS:
-                raise HTTPException(409, 'Reopen the app and confirm the $5.00 merchant fee before paying.')
-            transfer=commit_wallet_transfer(con,row['payer_id'],row['requester_id'],row['amount_cents'],'payment-request:'+str(row['id']))
-            transfer_id=transfer['id']
-        con.execute('UPDATE payment_requests SET status=?,transfer_id=?,updated_at=? WHERE id=?',(status,transfer_id,now_iso(),row['id']))
-    return {'ok':True,'already_processed':False,'status':status,'transfer_id':transfer_id}
-
-
-# Admin-initiated BTC withdrawals. This app records consent and payment receipts;
-# it never controls a Bitcoin wallet or broadcasts a transaction.
-class WithdrawalCreate(BaseModel):
-    model_config = {'extra': 'forbid'}
-    member_id: int = Field(strict=True, gt=0, le=MAX_WALLET_CENTS)
-    amount_cents: int = Field(strict=True, gt=0, le=MAX_WALLET_CENTS)
-    btc_satoshis: int = Field(strict=True, gt=0, le=2100000000000000)
-    note: str = Field(default='', max_length=1000)
-    request_id: uuid.UUID
-
-
-class WithdrawalConsent(BaseModel):
-    model_config = {'extra': 'forbid'}
-    action: Literal['accept', 'decline']
-    btc_address: str = Field(default='', max_length=90)
-    agreed_amount_cents: int | None = Field(default=None, strict=True, gt=0)
-    agreed_btc_satoshis: int | None = Field(default=None, strict=True, gt=0)
-
-
-class WithdrawalReview(BaseModel):
-    model_config = {'extra': 'forbid'}
-    action: Literal['approve', 'reject', 'cancel', 'paid']
-    note: str = Field(min_length=1, max_length=1000)
-    txid: str = Field(default='', max_length=64)
-    btc_address: str = Field(default='', max_length=90)
-    confirmed_reserve: bool = Field(default=False, strict=True)
-    confirmed_sent: bool = Field(default=False, strict=True)
-    confirmed_not_sent: bool = Field(default=False, strict=True)
-
-    @field_validator('note')
-    @classmethod
-    def nonempty_note(cls, value):
-        value = value.strip()
-        if not value:
-            raise ValueError('Enter a note for the member.')
-        return value
-
-
-def withdrawal_view(row):
-    return {k: row[k] for k in ('id','user_id','amount_cents','btc_satoshis','status','btc_address',
-            'request_note','approval_note','resolution_note','txid','created_at','updated_at')}
-
-
-def withdrawal_event(con, withdrawal_id, actor, action, note=''):
-    con.execute('INSERT INTO withdrawal_events(withdrawal_id,actor_telegram_id,action,note,created_at) VALUES(?,?,?,?,?)',
-                (withdrawal_id,actor,action,note,now_iso()))
-
-
-async def notify_withdrawal(telegram_id, row, message):
-    try:
-        await telegram_bot.bot.send_message(chat_id=telegram_id,parse_mode=None,
-            text=f"Withdrawal #{row['id']}\n{message}\nUSD amount: {money(row['amount_cents'])}\nBTC to receive: {row['btc_satoshis']/100000000:.8f}\nWithdrawal fee: $0.00\nOpen the Mini App → Withdrawals to review.",
-            connect_timeout=5,read_timeout=10)
-        return True
-    except TelegramError as exc:
-        logger.warning('Withdrawal %s notification unconfirmed (%s)',row['id'],type(exc).__name__)
-        return False
-
-
-@api.post('/api/admin/withdrawals')
-async def create_withdrawal(req: WithdrawalCreate,x_telegram_init_data: str = Header(default='')):
-    admin = require_admin(x_telegram_init_data)
-    with db() as con:
-        con.execute('BEGIN IMMEDIATE')
-        old = con.execute('SELECT * FROM withdrawals WHERE request_id=?',(str(req.request_id),)).fetchone()
-        if old:
-            if (old['created_by'],old['user_id'],old['amount_cents'],old['btc_satoshis'],old['request_note']) != (admin['id'],req.member_id,req.amount_cents,req.btc_satoshis,req.note.strip()):
-                raise HTTPException(409,'This reference is already used for different withdrawal details.')
-            return {'ok':True,'already_processed':True,'withdrawal':withdrawal_view(old),'notification_sent':False}
-        user=con.execute('SELECT * FROM users WHERE id=?',(req.member_id,)).fetchone()
-        if not user: raise HTTPException(404,'Member not found.')
-        if user['balance_cents'] < req.amount_cents: raise HTTPException(409,'The member has insufficient available balance.')
-        if con.execute("SELECT id FROM withdrawals WHERE user_id=? AND status IN ('requested','accepted','approved')",(req.member_id,)).fetchone():
-            raise HTTPException(409,'This member already has an active withdrawal. Review it before creating another.')
-        stamp=now_iso()
-        cursor=con.execute('INSERT INTO withdrawals(user_id,request_id,amount_cents,btc_satoshis,request_note,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',
-                           (req.member_id,str(req.request_id),req.amount_cents,req.btc_satoshis,req.note.strip(),admin['id'],stamp,stamp))
-        row=con.execute('SELECT * FROM withdrawals WHERE id=?',(cursor.lastrowid,)).fetchone()
-        withdrawal_event(con,row['id'],admin['id'],'requested',req.note.strip())
-    sent=await notify_withdrawal(user['telegram_id'],row,'An admin requested a withdrawal. Accept and enter your receiving BTC address, or decline. Funds are reserved when you accept or an admin approves directly using your receiving address.\n'+row['request_note'])
-    return {'ok':True,'already_processed':False,'withdrawal':withdrawal_view(row),'notification_sent':sent}
-
-
-@api.get('/api/withdrawals')
-async def member_withdrawals(page: int = Query(default=1,ge=1,le=1000000),x_telegram_init_data: str = Header(default='')):
-    user=get_or_create_user(verify_init_data(x_telegram_init_data))
-    with db() as con:
-        rows=con.execute('SELECT * FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 25 OFFSET ?',(user['id'],(page-1)*25)).fetchall()
-        total=con.execute('SELECT COUNT(*) FROM withdrawals WHERE user_id=?',(user['id'],)).fetchone()[0]
-        reserved=con.execute("SELECT COALESCE(SUM(amount_cents),0) FROM withdrawals WHERE user_id=? AND status IN ('accepted','approved')",(user['id'],)).fetchone()[0]
-    return {'withdrawals':[withdrawal_view(r) for r in rows],'page':page,'total':total,'reserved_cents':reserved}
-
-
-@api.get('/api/admin/withdrawals')
-async def admin_withdrawals(page: int = Query(default=1,ge=1,le=1000000),status: Literal['all','requested','accepted','approved','paid','declined','rejected','canceled']='all',x_telegram_init_data: str = Header(default='')):
-    require_admin(x_telegram_init_data)
-    with db() as con:
-        rows=con.execute('''SELECT w.*,u.first_name,u.username,u.balance_cents FROM withdrawals w
-            JOIN users u ON u.id=w.user_id WHERE (?='all' OR w.status=?) ORDER BY w.id DESC LIMIT 25 OFFSET ?''',(status,status,(page-1)*25)).fetchall()
-        total=con.execute("SELECT COUNT(*) FROM withdrawals WHERE (?='all' OR status=?)",(status,status)).fetchone()[0]
-    return {'withdrawals':[{**withdrawal_view(r),'first_name':r['first_name'],'username':r['username'],'balance_cents':r['balance_cents']} for r in rows],'page':page,'total':total}
-
-
-@api.post('/api/withdrawals/{withdrawal_id}/decision')
-async def consent_withdrawal(withdrawal_id: int,req: WithdrawalConsent,x_telegram_init_data: str = Header(default='')):
-    tg=verify_init_data(x_telegram_init_data)
-    user=get_or_create_user(tg)
-    address=''
-    if req.action=='accept':
-        try: address=normalize_btc_address(req.btc_address)
-        except ValueError as exc: raise HTTPException(422,str(exc)) from None
-    status='accepted' if req.action=='accept' else 'declined'
-    with db() as con:
-        con.execute('BEGIN IMMEDIATE')
-        row=con.execute('SELECT * FROM withdrawals WHERE id=? AND user_id=?',(withdrawal_id,user['id'])).fetchone()
-        if not row: raise HTTPException(404,'Withdrawal not found.')
-        if req.action=='accept' and (req.agreed_amount_cents != row['amount_cents'] or req.agreed_btc_satoshis != row['btc_satoshis']):
-            raise HTTPException(409,'Refresh and confirm the exact USD and BTC amounts.')
-        if row['status']!='requested':
-            if (status=='declined' and row['status']=='declined') or (status=='accepted' and row['status'] in ('accepted','approved','paid') and row['btc_address']==address):
-                return {'ok':True,'already_processed':True,'withdrawal':withdrawal_view(row)}
-            raise HTTPException(409,'This withdrawal is already '+row['status']+'. Refresh your history.')
-        if req.action=='accept':
-            changed=con.execute('UPDATE users SET balance_cents=balance_cents-? WHERE id=? AND balance_cents>=?',(row['amount_cents'],user['id'],row['amount_cents']))
-            if changed.rowcount!=1: raise HTTPException(409,'Insufficient available balance. The request remains pending.')
-        con.execute('UPDATE withdrawals SET status=?,btc_address=?,updated_at=? WHERE id=?',(status,address or None,now_iso(),withdrawal_id))
-        withdrawal_event(con,withdrawal_id,tg['id'],status)
-        updated=con.execute('SELECT * FROM withdrawals WHERE id=?',(withdrawal_id,)).fetchone()
-    # The accepted address is now in the authenticated admin review queue.
-    return {'ok':True,'already_processed':False,'withdrawal':withdrawal_view(updated)}
-
-
-@api.post('/api/admin/withdrawals/{withdrawal_id}/decision')
-async def review_withdrawal(withdrawal_id: int,req: WithdrawalReview,x_telegram_init_data: str = Header(default='')):
-    admin=require_admin(x_telegram_init_data)
-    status={'approve':'approved','reject':'rejected','cancel':'canceled','paid':'paid'}[req.action]
-    txid=req.txid.strip().lower()
-    address=''
-    if req.action=='approve' and req.btc_address.strip():
-        try: address=normalize_btc_address(req.btc_address)
-        except ValueError as exc: raise HTTPException(422,str(exc)) from None
-    if req.action=='paid' and (not req.confirmed_sent or len(txid)!=64 or any(c not in '0123456789abcdef' for c in txid)):
-        raise HTTPException(422,'Confirm Bitcoin was sent and enter its 64-character transaction ID.')
-    with db() as con:
-        con.execute('BEGIN IMMEDIATE')
-        row=con.execute('SELECT w.*,u.telegram_id FROM withdrawals w JOIN users u ON u.id=w.user_id WHERE w.id=?',(withdrawal_id,)).fetchone()
-        if not row: raise HTTPException(404,'Withdrawal not found.')
-        if row['status']==status:
-            note=row['approval_note'] if req.action=='approve' else row['resolution_note']
-            if note!=req.note or (req.action=='paid' and row['txid']!=txid) or (req.action=='approve' and address and row['btc_address']!=address): raise HTTPException(409,'This withdrawal is already saved with different details.')
-            return {'ok':True,'already_processed':True,'withdrawal':withdrawal_view(row),'notification_sent':False}
-        allowed={'approve':('requested','accepted'),'reject':('accepted','approved'),'cancel':('requested',),'paid':('approved',)}
-        if row['status'] not in allowed[req.action]: raise HTTPException(409,'Cannot '+req.action+' a '+row['status']+' withdrawal.')
-        if req.action=='reject':
-            if not req.confirmed_not_sent: raise HTTPException(422,'Confirm that no Bitcoin was sent before releasing reserved funds.')
-            changed=con.execute('UPDATE users SET balance_cents=balance_cents+? WHERE id=? AND balance_cents<=?',(row['amount_cents'],row['user_id'],MAX_WALLET_CENTS-row['amount_cents']))
-            if changed.rowcount!=1: raise HTTPException(409,'The balance cannot receive this release yet. No funds were changed.')
-        if req.action=='approve':
-            if row['status']=='requested':
-                if not address or not req.confirmed_reserve:
-                    raise HTTPException(422,'Enter the receiving BTC address and confirm reserving the member’s funds without member acceptance.')
-                changed=con.execute('UPDATE users SET balance_cents=balance_cents-? WHERE id=? AND balance_cents>=?',(row['amount_cents'],row['user_id'],row['amount_cents']))
-                if changed.rowcount!=1: raise HTTPException(409,'Insufficient available balance. Nothing was reserved.')
-            elif address and address!=row['btc_address']:
-                raise HTTPException(409,'The member already accepted with a different address. Refresh the request; the address cannot be changed.')
-            con.execute('UPDATE withdrawals SET status=?,btc_address=?,approval_note=?,reviewed_by=?,updated_at=? WHERE id=?',(status,address or row['btc_address'],req.note,admin['id'],now_iso(),withdrawal_id))
-        else:
-            con.execute('UPDATE withdrawals SET status=?,resolution_note=?,txid=?,reviewed_by=?,updated_at=? WHERE id=?',(status,req.note,txid if req.action=='paid' else None,admin['id'],now_iso(),withdrawal_id))
-        withdrawal_event(con,withdrawal_id,admin['id'],'approved_without_member_acceptance' if req.action=='approve' and row['status']=='requested' else status,req.note)
-        updated=con.execute('SELECT * FROM withdrawals WHERE id=?',(withdrawal_id,)).fetchone()
-    message={'approve':'Approved for manual BTC payment. Funds remain reserved.','reject':'Rejected. Reserved USD funds were returned to your available balance.','cancel':'Canceled. No funds were deducted.','paid':'Admin recorded Bitcoin payment. Transaction ID: '+txid}[req.action]
-    sent=await notify_withdrawal(row['telegram_id'],updated,message+('\nReceiving BTC address: '+updated['btc_address'] if req.action=='approve' else '')+'\nAdmin note: '+req.note)
-    return {'ok':True,'already_processed':False,'withdrawal':withdrawal_view(updated),'notification_sent':sent}
-
-
-
 
 
 # Member-owned social pages. Wallet and Telegram identifiers are never exposed.
@@ -1839,3 +975,4 @@ async def like_profile_post(post_id:int,req:ProfileLikeInput,x_telegram_init_dat
         if req.liked:con.execute('INSERT OR IGNORE INTO profile_likes VALUES(?,?)',(post_id,user['id']))
         else:con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,user['id']))
     return {'ok':True}
+
