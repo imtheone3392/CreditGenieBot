@@ -1,4 +1,6 @@
 import os
+import base64
+import binascii
 import json
 import hmac
 import hashlib
@@ -166,6 +168,13 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS social_profiles(
+                user_id INTEGER PRIMARY KEY REFERENCES users(id),
+                display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '',
+                interests TEXT NOT NULL DEFAULT '', theme TEXT NOT NULL DEFAULT 'pink',
+                photo TEXT NOT NULL DEFAULT '', published INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS withdrawals(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1684,3 +1693,75 @@ async def review_withdrawal(withdrawal_id: int,req: WithdrawalReview,x_telegram_
     return {'ok':True,'already_processed':False,'withdrawal':withdrawal_view(updated),'notification_sent':sent}
 
 
+
+
+
+# Member-owned social pages. Wallet and Telegram identifiers are never exposed.
+class SocialProfileInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    display_name: str = Field(min_length=1, max_length=60)
+    bio: str = Field(default='', max_length=1000)
+    interests: str = Field(default='', max_length=200)
+    theme: Literal['pink', 'violet', 'ocean', 'midnight'] = 'pink'
+    photo: str = Field(default='', max_length=410000)
+    published: bool = False
+
+    @field_validator('display_name')
+    @classmethod
+    def profile_name(cls, value):
+        if not value.strip(): raise ValueError('Enter your display name.')
+        return value.strip()
+
+    @field_validator('photo')
+    @classmethod
+    def profile_photo(cls, value):
+        if not value: return value
+        prefix = 'data:image/jpeg;base64,'
+        if not value.startswith(prefix): raise ValueError('Upload a JPEG profile photo.')
+        try: data = base64.b64decode(value[len(prefix):], validate=True)
+        except (ValueError, binascii.Error): raise ValueError('Invalid photo.')
+        if len(data)>300000 or not data.startswith(b'\xff\xd8\xff') or not data.endswith(b'\xff\xd9'):
+            raise ValueError('Invalid photo or photo is too large.')
+        return value
+
+
+def social_view(row):
+    return {k: row[k] for k in ('user_id','display_name','bio','interests','theme','photo','published')}
+
+
+@api.get('/api/profiles/me')
+async def own_profile(x_telegram_init_data: str = Header(default='')):
+    user = get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        row = con.execute('SELECT * FROM social_profiles WHERE user_id=?',(user['id'],)).fetchone()
+    return social_view(row) if row else {'user_id':user['id'],'display_name':user['first_name'] or 'New member','bio':'','interests':'','theme':'pink','photo':'','published':False}
+
+
+@api.put('/api/profiles/me')
+async def save_profile(req: SocialProfileInput, x_telegram_init_data: str = Header(default='')):
+    user = get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        con.execute("""INSERT INTO social_profiles(user_id,display_name,bio,interests,theme,photo,published,updated_at)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET
+            display_name=excluded.display_name,bio=excluded.bio,interests=excluded.interests,
+            theme=excluded.theme,photo=excluded.photo,published=excluded.published,updated_at=excluded.updated_at""",
+            (user['id'],req.display_name,req.bio,req.interests,req.theme,req.photo,int(req.published),now_iso()))
+    return {'ok':True}
+
+
+@api.get('/api/profiles')
+async def browse_profiles(page: int = Query(default=1,ge=1,le=1000000),x_telegram_init_data: str = Header(default='')):
+    verify_init_data(x_telegram_init_data)
+    with db() as con:
+        rows=con.execute('SELECT * FROM social_profiles WHERE published=1 ORDER BY updated_at DESC,user_id LIMIT 12 OFFSET ?',((page-1)*12,)).fetchall()
+        total=con.execute('SELECT COUNT(*) FROM social_profiles WHERE published=1').fetchone()[0]
+    return {'profiles':[social_view(r) for r in rows],'total':total,'page':page}
+
+
+@api.get('/api/profiles/{member_id}')
+async def view_profile(member_id: int,x_telegram_init_data: str = Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        row=con.execute('SELECT * FROM social_profiles WHERE user_id=? AND (published=1 OR user_id=?)',(member_id,user['id'])).fetchone()
+    if not row: raise HTTPException(404,'This profile is not available.')
+    return social_view(row)
