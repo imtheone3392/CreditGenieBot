@@ -163,6 +163,11 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS chat_groups(id INTEGER PRIMARY KEY,name TEXT NOT NULL,owner_id INTEGER NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS chat_members(group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,status TEXT NOT NULL CHECK(status IN ('invited','active')),PRIMARY KEY(group_id,user_id));
+            CREATE TABLE IF NOT EXISTS chat_messages(id INTEGER PRIMARY KEY,group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,body TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(user_id,request_id));
+            CREATE INDEX IF NOT EXISTS idx_chat_history ON chat_messages(group_id,id);
+
             CREATE TABLE IF NOT EXISTS profile_posts(
                 id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
                 body TEXT NOT NULL, created_at TEXT NOT NULL
@@ -976,3 +981,115 @@ async def like_profile_post(post_id:int,req:ProfileLikeInput,x_telegram_init_dat
         else:con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,user['id']))
     return {'ok':True}
 
+
+
+
+class GroupCreate(BaseModel):
+    name: str = Field(min_length=1,max_length=60)
+    @field_validator('name')
+    @classmethod
+    def clean(cls,v):
+        if not v.strip():raise ValueError('Enter a group name.')
+        return v.strip()
+
+class GroupInvite(BaseModel):
+    member_id:int=Field(gt=0)
+
+class GroupMessage(BaseModel):
+    body:str=Field(min_length=1,max_length=2000)
+    request_id:uuid.UUID
+    @field_validator('body')
+    @classmethod
+    def clean(cls,v):
+        if not v.strip():raise ValueError('Write a message.')
+        return v.strip()
+
+
+def group_access(con,gid,uid,owner=False):
+    row=con.execute("SELECT g.* FROM chat_groups g JOIN chat_members m ON m.group_id=g.id WHERE g.id=? AND m.user_id=? AND m.status='active'",(gid,uid)).fetchone()
+    if not row:raise HTTPException(404,'Group not available.')
+    if owner and row['owner_id']!=uid:raise HTTPException(403,'Only the group creator can invite members.')
+    return row
+
+
+@api.get('/api/groups')
+async def list_groups(x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        rows=c.execute("SELECT g.*,m.status,(SELECT COUNT(*) FROM chat_members a WHERE a.group_id=g.id AND a.status='active') AS member_count FROM chat_groups g JOIN chat_members m ON m.group_id=g.id WHERE m.user_id=? ORDER BY g.id DESC",(u['id'],)).fetchall()
+    return {'groups':[dict(r) for r in rows]}
+
+
+@api.post('/api/groups')
+async def create_group(req:GroupCreate,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        if c.execute('SELECT COUNT(*) FROM chat_groups WHERE owner_id=?',(u['id'],)).fetchone()[0]>=20:raise HTTPException(409,'You can create up to 20 groups.')
+        gid=c.execute('INSERT INTO chat_groups(name,owner_id,created_at) VALUES(?,?,?)',(req.name,u['id'],now_iso())).lastrowid
+        c.execute("INSERT INTO chat_members VALUES(?,?,'active')",(gid,u['id']))
+    return {'id':gid}
+
+
+@api.post('/api/groups/{gid}/invite')
+async def invite_group(gid:int,req:GroupInvite,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');group_access(c,gid,u['id'],True)
+        if c.execute('SELECT COUNT(*) FROM chat_members WHERE group_id=?',(gid,)).fetchone()[0]>=100:raise HTTPException(409,'Group limit reached (100 members and invitations).')
+        if not c.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(req.member_id,)).fetchone():raise HTTPException(404,'Choose a member with a published profile.')
+        c.execute("INSERT OR IGNORE INTO chat_members VALUES(?,?,'invited')",(gid,req.member_id))
+    return {'ok':True}
+
+
+@api.post('/api/groups/{gid}/join')
+async def join_group(gid:int,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        result=c.execute("UPDATE chat_members SET status='active' WHERE group_id=? AND user_id=?",(gid,u['id']))
+        if result.rowcount!=1:raise HTTPException(404,'Invitation not found.')
+    return {'ok':True}
+
+
+@api.delete('/api/groups/{gid}/membership')
+async def leave_group(gid:int,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        group=c.execute('SELECT * FROM chat_groups WHERE id=?',(gid,)).fetchone()
+        if group and group['owner_id']==u['id']:
+            raise HTTPException(409,'The creator must delete the group instead of leaving.')
+        c.execute('DELETE FROM chat_members WHERE group_id=? AND user_id=?',(gid,u['id']))
+    return {'ok':True}
+
+
+@api.delete('/api/groups/{gid}')
+async def delete_group(gid:int,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');group_access(c,gid,u['id'],True)
+        for table in ['chat_messages','chat_members']:c.execute('DELETE FROM '+table+' WHERE group_id=?',(gid,))
+        c.execute('DELETE FROM chat_groups WHERE id=?',(gid,))
+    return {'ok':True}
+
+
+@api.get('/api/groups/{gid}/messages')
+async def group_messages(gid:int,before:int=Query(default=0,ge=0),x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        group_access(c,gid,u['id'])
+        rows=c.execute("SELECT m.id,m.user_id,m.body,m.created_at,COALESCE(p.display_name,u.first_name,'Member') AS name FROM chat_messages m JOIN users u ON u.id=m.user_id LEFT JOIN social_profiles p ON p.user_id=m.user_id WHERE m.group_id=? AND (?=0 OR m.id<?) ORDER BY m.id DESC LIMIT 50",(gid,before,before)).fetchall()
+    return {'messages':[dict(r) for r in reversed(rows)]}
+
+
+@api.post('/api/groups/{gid}/messages')
+async def send_group_message(gid:int,req:GroupMessage,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');group_access(c,gid,u['id'])
+        old=c.execute('SELECT * FROM chat_messages WHERE user_id=? AND request_id=?',(u['id'],str(req.request_id))).fetchone()
+        if old:
+            if old['group_id']!=gid or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
+            return {'ok':True,'id':old['id']}
+        mid=c.execute('INSERT INTO chat_messages(group_id,user_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(gid,u['id'],req.body,str(req.request_id),now_iso())).lastrowid
+    return {'ok':True,'id':mid}
