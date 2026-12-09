@@ -1134,6 +1134,17 @@ async def create_group(req:GroupCreate,x_telegram_init_data:str=Header(default='
     return {'id':gid}
 
 
+@api.patch('/api/groups/{gid}')
+async def rename_group(gid:int,req:GroupCreate,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        group=group_access(c,gid,u['id'])
+        if group['owner_id']!=u['id']:raise HTTPException(403,'Only the group creator can rename this chat.')
+        c.execute('UPDATE chat_groups SET name=? WHERE id=?',(req.name,gid))
+    return {'ok':True,'id':gid,'name':req.name}
+
+
 @api.post('/api/groups/{gid}/invite')
 async def invite_group(gid:int,req:GroupInvite,x_telegram_init_data:str=Header(default='')):
     u=get_or_create_user(verify_init_data(x_telegram_init_data))
@@ -1331,3 +1342,4 @@ async def set_phone_alert_preferences(req:PhoneAlertPreference,x_telegram_init_d
         c.execute('INSERT INTO notification_preferences VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled',(u['id'],int(req.enabled)))
         if not req.enabled:c.execute("UPDATE phone_notifications SET status='skipped' WHERE user_id=? AND status='pending'",(u['id'],))
     return {'enabled':req.enabled}
+
