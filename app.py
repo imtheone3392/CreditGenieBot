@@ -164,6 +164,7 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS friendships(id INTEGER PRIMARY KEY,requester INTEGER NOT NULL,recipient INTEGER NOT NULL,low_id INTEGER NOT NULL,high_id INTEGER NOT NULL,status TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(low_id,high_id));
             CREATE TABLE IF NOT EXISTS notification_preferences(user_id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS phone_notifications(
                 id INTEGER PRIMARY KEY,event_key TEXT NOT NULL,user_id INTEGER NOT NULL,
@@ -1272,6 +1273,8 @@ async def social_alerts(x_telegram_init_data:str=Header(default='')):
         if is_admin(tg['id']):
             unread=c.execute("SELECT COUNT(*) FROM member_messages WHERE direction='incoming' AND read_at IS NULL").fetchone()[0]
             if unread:alerts.append({'kind':'admin','title':'Member inbox','count':unread})
+        friends=c.execute("SELECT COUNT(*) FROM friendships f JOIN users u ON u.id=f.requester WHERE f.recipient=? AND f.status='pending' AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)",(u['id'],)).fetchone()[0]
+        if friends:alerts.append({'kind':'friend','title':'Friend requests','count':friends})
         direct=c.execute('SELECT COUNT(*) FROM direct_messages WHERE recipient_id=? AND read_at IS NULL',(u['id'],)).fetchone()[0]
         if direct:alerts.append({'kind':'direct','title':'Direct messages','count':direct})
     return {'alerts':alerts,'total':sum(a['count'] for a in alerts)}
@@ -1348,3 +1351,54 @@ async def set_phone_alert_preferences(req:PhoneAlertPreference,x_telegram_init_d
         if not req.enabled:c.execute("UPDATE phone_notifications SET status='skipped' WHERE user_id=? AND status='pending'",(u['id'],))
     return {'enabled':req.enabled}
 
+
+
+
+@api.get('/api/invite-link')
+async def member_invite_link(x_telegram_init_data:str=Header(default='')):
+    verify_init_data(x_telegram_init_data)
+    return {'url':'https://t.me/'+telegram_bot.bot.username+'?start=invite'}
+
+@api.get('/api/friends')
+async def friends_list(x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        rows=c.execute("SELECT f.*,CASE WHEN requester=? THEN recipient ELSE requester END AS peer_id,COALESCE(p.display_name,v.first_name,'Member') AS name FROM friendships f JOIN users v ON v.id=CASE WHEN requester=? THEN recipient ELSE requester END LEFT JOIN social_profiles p ON p.user_id=v.id WHERE (requester=? OR recipient=?) AND f.status IN ('pending','accepted') AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=v.telegram_id) ORDER BY f.id DESC",(u['id'],u['id'],u['id'],u['id'])).fetchall()
+    return {'friends':[dict(r) for r in rows]}
+
+@api.post('/api/friends/{peer_id}')
+async def request_friend(peer_id:int,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    if peer_id==u['id']:raise HTTPException(422,'Choose another member.')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        peer=c.execute('SELECT u.id FROM users u JOIN social_profiles p ON p.user_id=u.id WHERE u.id=? AND p.published=1 AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)',(peer_id,)).fetchone()
+        if not peer:raise HTTPException(404,'Member unavailable.')
+        lo,hi=sorted([u['id'],peer_id])
+        old=c.execute('SELECT * FROM friendships WHERE low_id=? AND high_id=?',(lo,hi)).fetchone()
+        if old and old['status'] in ('pending','accepted'):return {'status':old['status']}
+        if old and (datetime.now(timezone.utc)-datetime.fromisoformat(old['updated_at'])).total_seconds()<86400:raise HTTPException(429,'Please wait a day before sending another request.')
+        if c.execute("SELECT COUNT(*) FROM friendships WHERE requester=? AND status='pending'",(u['id'],)).fetchone()[0]>=50:raise HTTPException(429,'You have 50 pending requests. Cancel some before adding more.')
+        c.execute("INSERT INTO friendships(requester,recipient,low_id,high_id,status,updated_at) VALUES(?,?,?,?,'pending',?) ON CONFLICT(low_id,high_id) DO UPDATE SET requester=excluded.requester,recipient=excluded.recipient,status='pending',updated_at=excluded.updated_at",(u['id'],peer_id,lo,hi,now_iso()))
+        queue_phone_alert(c,'friend:'+str(uuid.uuid4()),peer_id,u['id'],'friend','TMG CLUB: You have a new friend request. Open People to respond.')
+    return {'status':'pending'}
+
+class FriendAction(BaseModel):
+    action:Literal['accept','decline','cancel','remove']
+
+@api.post('/api/friend-requests/{request_id}')
+async def respond_friend(request_id:int,req:FriendAction,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        row=c.execute('SELECT * FROM friendships WHERE id=?',(request_id,)).fetchone()
+        if not row or u['id'] not in (row['requester'],row['recipient']):raise HTTPException(404,'Request unavailable.')
+        other=row['recipient'] if u['id']==row['requester'] else row['requester']
+        if c.execute('SELECT 1 FROM removed_members r JOIN users v ON v.telegram_id=r.telegram_id WHERE v.id=?',(other,)).fetchone():raise HTTPException(404,'Member unavailable.')
+        if req.action in ('accept','decline') and (u['id']!=row['recipient'] or row['status']!='pending'):raise HTTPException(409,'Only the recipient can respond to a pending request.')
+        if req.action=='cancel' and (u['id']!=row['requester'] or row['status']!='pending'):raise HTTPException(409,'Only the sender can cancel a pending request.')
+        if req.action=='remove' and row['status']!='accepted':raise HTTPException(409,'This member is not on your friends list.')
+        status='accepted' if req.action=='accept' else 'closed'
+        c.execute('UPDATE friendships SET status=?,updated_at=? WHERE id=?',(status,now_iso(),request_id))
+        if req.action=='accept':queue_phone_alert(c,'friend-accepted:'+str(uuid.uuid4()),other,u['id'],'friend','TMG CLUB: Your friend request was accepted. Open People to see your friends.')
+    return {'status':status}
