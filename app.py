@@ -1,4 +1,5 @@
 import os
+import re
 import asyncio
 import base64
 import binascii
@@ -164,6 +165,7 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS member_private_phones(user_id INTEGER PRIMARY KEY,phone TEXT NOT NULL,updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS friendships(id INTEGER PRIMARY KEY,requester INTEGER NOT NULL,recipient INTEGER NOT NULL,low_id INTEGER NOT NULL,high_id INTEGER NOT NULL,status TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(low_id,high_id));
             CREATE TABLE IF NOT EXISTS notification_preferences(user_id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS phone_notifications(
@@ -246,7 +248,7 @@ def init_db():
 # -------------------------------------------------
 
 def verify_init_data(
-    init_data: str
+    init_data: str, require_phone: bool = True
 ):
 
     if not init_data:
@@ -347,6 +349,10 @@ def verify_init_data(
         )
 
     check_member_access(user["id"])
+    if require_phone and not is_admin(user['id']):
+        with db() as c:
+            found=c.execute('SELECT 1 FROM member_private_phones p JOIN users u ON u.id=p.user_id WHERE u.telegram_id=?',(user['id'],)).fetchone()
+        if not found:raise HTTPException(403,'Add your phone number to finish joining. Reopen the app to continue.')
     return user
 
 
@@ -705,14 +711,17 @@ async def me(
 ):
 
     tg = verify_init_data(
-        x_telegram_init_data
+        x_telegram_init_data, require_phone=False
     )
 
     user = get_or_create_user(
         tg
     )
 
+    with db() as c:
+        has_phone=bool(c.execute("SELECT 1 FROM member_private_phones WHERE user_id=?",(user["id"],)).fetchone())
     return {
+        "phone_required": not has_phone and not is_admin(tg["id"]),
         "member_id": user["id"],
         "first_name":
             user["first_name"],
@@ -749,6 +758,7 @@ async def admin_stats(x_telegram_init_data: str = Header(default="")):
 # -------------------------------------------------
 
 class MemberResponse(BaseModel):
+    phone: str | None = None
     id: int
     first_name: str | None
     username: str | None
@@ -795,7 +805,7 @@ async def admin_members(
     with db() as con:
         total = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         rows = con.execute(
-            "SELECT u.id, u.telegram_id, u.first_name, u.username, u.created_at AS joined_at, EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id) AS removed "
+            "SELECT u.id, u.telegram_id, u.first_name, u.username, (SELECT phone FROM member_private_phones p WHERE p.user_id=u.id) AS phone, u.created_at AS joined_at, EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id) AS removed "
             "FROM users u ORDER BY u.id DESC LIMIT ? OFFSET ?",
             (page_size, (page - 1) * page_size),
         ).fetchall()
@@ -1402,3 +1412,21 @@ async def respond_friend(request_id:int,req:FriendAction,x_telegram_init_data:st
         c.execute('UPDATE friendships SET status=?,updated_at=? WHERE id=?',(status,now_iso(),request_id))
         if req.action=='accept':queue_phone_alert(c,'friend-accepted:'+str(uuid.uuid4()),other,u['id'],'friend','TMG CLUB: Your friend request was accepted. Open People to see your friends.')
     return {'status':status}
+
+
+
+class MemberPhoneInput(BaseModel):
+    phone:str=Field(min_length=7,max_length=40)
+    @field_validator('phone')
+    @classmethod
+    def normalize(cls,v):
+        v=re.sub(r'[\s().-]','',v)
+        if not re.fullmatch(r'\+[1-9][0-9]{6,14}',v):raise ValueError('Enter a valid phone number with country code, such as +1 702 555 0123.')
+        return v
+
+@api.put('/api/me/phone')
+async def save_member_phone(req:MemberPhoneInput,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data,require_phone=False))
+    with db() as c:
+        c.execute('INSERT INTO member_private_phones VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET phone=excluded.phone,updated_at=excluded.updated_at',(u['id'],req.phone,now_iso()))
+    return {'ok':True}
