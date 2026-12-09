@@ -164,6 +164,10 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS direct_messages(id INTEGER PRIMARY KEY,sender_id INTEGER NOT NULL,recipient_id INTEGER NOT NULL,body TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,read_at TEXT,UNIQUE(sender_id,request_id));
+            CREATE INDEX IF NOT EXISTS idx_dm_pair ON direct_messages(sender_id,recipient_id,id);
+            CREATE INDEX IF NOT EXISTS idx_dm_recipient ON direct_messages(recipient_id,id);
+
             CREATE TABLE IF NOT EXISTS chat_read_state(group_id INTEGER NOT NULL,user_id INTEGER NOT NULL,last_id INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(group_id,user_id));
 
             CREATE TABLE IF NOT EXISTS removed_members(telegram_id INTEGER PRIMARY KEY,removed_by INTEGER NOT NULL,reason TEXT NOT NULL,removed_at TEXT NOT NULL);
@@ -1176,6 +1180,8 @@ async def social_alerts(x_telegram_init_data:str=Header(default='')):
         if is_admin(tg['id']):
             unread=c.execute("SELECT COUNT(*) FROM member_messages WHERE direction='incoming' AND read_at IS NULL").fetchone()[0]
             if unread:alerts.append({'kind':'admin','title':'Member inbox','count':unread})
+        direct=c.execute('SELECT COUNT(*) FROM direct_messages WHERE recipient_id=? AND read_at IS NULL',(u['id'],)).fetchone()[0]
+        if direct:alerts.append({'kind':'direct','title':'Direct messages','count':direct})
     return {'alerts':alerts,'total':sum(a['count'] for a in alerts)}
 
 @api.get('/api/feed')
@@ -1184,3 +1190,47 @@ async def social_feed(page:int=Query(default=1,ge=1,le=1000000),x_telegram_init_
     with db() as c:
         rows=c.execute("SELECT p.id,p.user_id,p.body,p.created_at,s.display_name,s.photo FROM profile_posts p JOIN social_profiles s ON s.user_id=p.user_id WHERE s.published=1 ORDER BY p.id DESC LIMIT 20 OFFSET ?",((page-1)*20,)).fetchall()
     return {'posts':[dict(r) for r in rows],'page':page}
+
+
+
+@api.get('/api/direct')
+async def direct_inbox(x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        rows=c.execute("SELECT d.*,CASE WHEN d.sender_id=? THEN d.recipient_id ELSE d.sender_id END AS peer_id FROM direct_messages d WHERE d.id IN (SELECT MAX(id) FROM direct_messages WHERE sender_id=? OR recipient_id=? GROUP BY CASE WHEN sender_id=? THEN recipient_id ELSE sender_id END) ORDER BY d.id DESC LIMIT 100",(u['id'],u['id'],u['id'],u['id'])).fetchall()
+        result=[]
+        for r in rows:
+            peer=c.execute("SELECT COALESCE(p.display_name,u.first_name,'Member') AS name FROM users u LEFT JOIN social_profiles p ON p.user_id=u.id WHERE u.id=?",(r['peer_id'],)).fetchone()
+            unread=c.execute('SELECT COUNT(*) FROM direct_messages WHERE sender_id=? AND recipient_id=? AND read_at IS NULL',(r['peer_id'],u['id'])).fetchone()[0]
+            result.append({'peer_id':r['peer_id'],'name':peer['name'] if peer else 'Member','body':r['body'],'created_at':r['created_at'],'unread':unread})
+    return {'threads':result}
+
+@api.get('/api/direct/{peer_id}')
+async def direct_history(peer_id:int,before:int=Query(default=0,ge=0),x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        rows=c.execute('SELECT id,sender_id,body,created_at,read_at FROM direct_messages WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND (?=0 OR id<?) ORDER BY id DESC LIMIT 50',(u['id'],peer_id,peer_id,u['id'],before,before)).fetchall()
+    return {'messages':[dict(r) for r in reversed(rows)]}
+
+@api.post('/api/direct/{peer_id}')
+async def direct_send(peer_id:int,req:GroupMessage,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    if peer_id==u['id']:raise HTTPException(422,'Choose another member.')
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        peer=c.execute('SELECT telegram_id FROM users WHERE id=?',(peer_id,)).fetchone()
+        if not peer or c.execute('SELECT 1 FROM removed_members WHERE telegram_id=?',(peer['telegram_id'],)).fetchone():raise HTTPException(404,'Member unavailable.')
+        known=c.execute('SELECT 1 FROM direct_messages WHERE sender_id=? AND recipient_id=?',(peer_id,u['id'])).fetchone()
+        if not known and not c.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(peer_id,)).fetchone():raise HTTPException(404,'Choose a published member profile.')
+        old=c.execute('SELECT * FROM direct_messages WHERE sender_id=? AND request_id=?',(u['id'],str(req.request_id))).fetchone()
+        if old:
+            if old['recipient_id']!=peer_id or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
+            return {'ok':True}
+        c.execute('INSERT INTO direct_messages(sender_id,recipient_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(u['id'],peer_id,req.body,str(req.request_id),now_iso()))
+    return {'ok':True}
+
+@api.post('/api/direct/{peer_id}/read')
+async def direct_read(peer_id:int,req:ChatReadInput,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:c.execute('UPDATE direct_messages SET read_at=? WHERE sender_id=? AND recipient_id=? AND id<=? AND read_at IS NULL',(now_iso(),peer_id,u['id'],req.through_id))
+    return {'ok':True}
