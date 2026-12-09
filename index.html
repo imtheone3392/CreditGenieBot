@@ -509,12 +509,12 @@ background:#f0f2f5!important;color:#17191c!important;-webkit-text-fill-color:#17
 }
 #homePostForm #homeBody::placeholder{color:#65676b!important;-webkit-text-fill-color:#65676b!important;opacity:1}
 #homePostForm #homeBody:focus{outline:2px solid #0866ff;outline-offset:1px}
-</style>
+#phoneJoin{position:fixed;inset:0;z-index:1000;background:#f0f2f5;overflow:auto;padding:40px 20px;color:#17191c}#phoneJoinForm{max-width:460px;margin:30px auto;padding:24px;background:white;border-radius:18px}#memberJoinPhone{background:#f0f2f5!important;color:#17191c!important;-webkit-text-fill-color:#17191c}#phoneJoinSave{margin-top:16px;background:#0866ff;color:white;width:100%}body.phone-joining .wrap,body.phone-joining .app-nav{display:none!important}</style>
 </head>
 
 <body>
 
-<div class="wrap">
+<div id="phoneJoin" hidden role="dialog" aria-modal="true" aria-labelledby="phoneJoinTitle"><form id="phoneJoinForm"><h2 id="phoneJoinTitle">Welcome to TMG CLUB</h2><p>Add your phone number to finish joining. Only platform admins can view it; it will not appear on your profile or in chats.</p><label for="memberJoinPhone">Phone number with country code</label><input id="memberJoinPhone" type="tel" autocomplete="tel" required maxlength="40" placeholder="+1 702 555 0123"><button type="submit" id="phoneJoinSave">Save and continue</button><p id="phoneJoinStatus" role="status"></p></form></div><div class="wrap">
 
 <!-- HEADER -->
 <div class="brand">
@@ -872,6 +872,8 @@ async function loadMe() {
         ? `Hi, ${me.first_name}`
         : '';
 
+    if(me.phone_required){$("phoneJoin").hidden=false;document.body.classList.add("phone-joining");currentUser=null;return;}
+    $("phoneJoin").hidden=true;document.body.classList.remove("phone-joining");
     adminEnabled =
       Boolean(me.is_admin);
 
@@ -1009,6 +1011,7 @@ async function loadAdminMembers(
 
 
               <div class="admin-meta">
+                Phone (admin only): ${esc(member.phone || "Not provided")}<br>
                 Joined:
                 ${esc(prettyTime(member.joined_at))}
               </div>
@@ -1513,12 +1516,14 @@ function resizeChatViewport(){const v=window.visualViewport;document.documentEle
 window.visualViewport?.addEventListener('resize',resizeChatViewport);window.visualViewport?.addEventListener('scroll',resizeChatViewport);window.addEventListener('resize',resizeChatViewport);resizeChatViewport();
 
 async function startApp(){await loadMe();if(currentUser){await loadMySocialPage();await loadGroups();setAppScreen('home',false);await Promise.all([loadFeed(),loadAlerts()]);}}
+$('phoneJoinForm').onsubmit=async e=>{e.preventDefault();$('phoneJoinSave').disabled=true;try{await api('/api/me/phone',{method:'PUT',body:JSON.stringify({phone:$('memberJoinPhone').value})});$('memberJoinPhone').value='';await startApp();}catch(err){$('phoneJoinStatus').textContent=err.message;}finally{$('phoneJoinSave').disabled=false;}};
 startApp();
 setInterval(()=>{if(adminEnabled)Promise.all([loadAdminMembers(),loadInbox()]);},10000);
 </script>
 
 </body>
 </html>
+
 
 
 
