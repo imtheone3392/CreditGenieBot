@@ -164,6 +164,15 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS notification_preferences(user_id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS phone_notifications(
+                id INTEGER PRIMARY KEY,event_key TEXT NOT NULL,user_id INTEGER NOT NULL,
+                actor_id INTEGER NOT NULL,kind TEXT NOT NULL,context_id INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt REAL NOT NULL DEFAULT 0,created_at TEXT NOT NULL,
+                UNIQUE(event_key,user_id));
+            CREATE INDEX IF NOT EXISTS idx_phone_pending ON phone_notifications(status,next_attempt);
+
             CREATE TABLE IF NOT EXISTS direct_messages(id INTEGER PRIMARY KEY,sender_id INTEGER NOT NULL,recipient_id INTEGER NOT NULL,body TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,read_at TEXT,UNIQUE(sender_id,request_id));
             CREATE INDEX IF NOT EXISTS idx_dm_pair ON direct_messages(sender_id,recipient_id,id);
             CREATE INDEX IF NOT EXISTS idx_dm_recipient ON direct_messages(recipient_id,id);
@@ -524,6 +533,61 @@ telegram_bot.add_handler(
 )
 
 
+# Durable phone alert outbox: event and notification commit together.
+def queue_phone_alert(con,event_key,user_id,actor_id,kind,text,context_id=0):
+    if user_id==actor_id:return
+    pref=con.execute('SELECT enabled FROM notification_preferences WHERE user_id=?',(user_id,)).fetchone()
+    if pref and not pref['enabled']:return
+    con.execute('INSERT OR IGNORE INTO phone_notifications(event_key,user_id,actor_id,kind,context_id,text,created_at) VALUES(?,?,?,?,?,?,?)',
+                (event_key,user_id,actor_id,kind,context_id,text,now_iso()))
+
+async def deliver_phone_alert(row):
+    with db() as con:
+        recipient=con.execute('SELECT telegram_id FROM users WHERE id=?',(row['user_id'],)).fetchone()
+        blocked=con.execute('SELECT 1 FROM removed_members r JOIN users u ON u.telegram_id=r.telegram_id WHERE u.id IN (?,?)',(row['user_id'],row['actor_id'])).fetchone()
+        pref=con.execute('SELECT enabled FROM notification_preferences WHERE user_id=?',(row['user_id'],)).fetchone()
+        eligible=recipient and not blocked and (not pref or pref['enabled'])
+        if eligible and row['kind'] in ('group','invite'):
+            member=con.execute('SELECT status FROM chat_members WHERE group_id=? AND user_id=?',(row['context_id'],row['user_id'])).fetchone()
+            eligible=member and member['status']==('active' if row['kind']=='group' else 'invited')
+        if eligible and row['kind']=='direct':
+            eligible=con.execute('SELECT 1 FROM direct_messages WHERE id=? AND read_at IS NULL',(row['context_id'],)).fetchone()
+    status='skipped';delay=0
+    if eligible:
+        try:
+            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Open CreditGenie',web_app=WebAppInfo(url=MINI_APP_URL))]]) if MINI_APP_URL else None
+            await telegram_bot.bot.send_message(chat_id=recipient['telegram_id'],text=row['text'],parse_mode=None,disable_notification=False,reply_markup=keyboard)
+            status='sent'
+        except (Forbidden,BadRequest):
+            status='unavailable'
+        except RetryAfter as exc:
+            value=exc.retry_after
+            delay=float(value.total_seconds() if hasattr(value,'total_seconds') else value)+1
+            status='pending'
+        except (TimedOut,NetworkError):
+            delay=min(300,2**(row['attempts']+2));status='pending' if row['attempts']<5 else 'failed'
+        except TelegramError:
+            status='failed'
+    with db() as con:
+        con.execute('UPDATE phone_notifications SET status=?,attempts=attempts+1,next_attempt=? WHERE id=?',(status,time.time()+delay,row['id']))
+    return delay
+
+async def phone_notification_worker():
+    while True:
+        try:
+            with db() as con:
+                row=con.execute("SELECT * FROM phone_notifications WHERE status='pending' AND next_attempt<=? ORDER BY id LIMIT 1",(time.time(),)).fetchone()
+            if row:
+                delay=await deliver_phone_alert(row)
+                # Respect Telegram's per-chat limit and server-provided retry delays.
+                await asyncio.sleep(max(1.1,delay))
+            else:await asyncio.sleep(2)
+        except asyncio.CancelledError:raise
+        except Exception:
+            logger.exception('Phone notification worker will retry')
+            await asyncio.sleep(5)
+
+
 # -------------------------------------------------
 # FASTAPI STARTUP
 # -------------------------------------------------
@@ -553,11 +617,17 @@ async def lifespan(
             drop_pending_updates=False
         )
 
+    notification_task=asyncio.create_task(phone_notification_worker())
     try:
 
         yield
 
     finally:
+        notification_task.cancel()
+        try:
+            await notification_task
+        except asyncio.CancelledError:
+            pass
 
         if telegram_bot.updater:
 
@@ -1008,7 +1078,9 @@ async def like_profile_post(post_id:int,req:ProfileLikeInput,x_telegram_init_dat
         post=con.execute('SELECT user_id FROM profile_posts WHERE id=?',(post_id,)).fetchone()
         if not post:raise HTTPException(404,'Post not found.')
         require_visible_profile(con,post['user_id'],user['id'])
-        if req.liked:con.execute('INSERT OR IGNORE INTO profile_likes VALUES(?,?)',(post_id,user['id']))
+        if req.liked:
+            added=con.execute('INSERT OR IGNORE INTO profile_likes VALUES(?,?)',(post_id,user['id']))
+            if added.rowcount:queue_phone_alert(con,'like:'+str(post_id)+':'+str(user['id']),post['user_id'],user['id'],'like','CreditGenie: Someone liked your post. Open your profile to see it.',post_id)
         else:con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,user['id']))
     return {'ok':True}
 
@@ -1069,7 +1141,9 @@ async def invite_group(gid:int,req:GroupInvite,x_telegram_init_data:str=Header(d
         c.execute('BEGIN IMMEDIATE');group_access(c,gid,u['id'],True)
         if c.execute('SELECT COUNT(*) FROM chat_members WHERE group_id=?',(gid,)).fetchone()[0]>=100:raise HTTPException(409,'Group limit reached (100 members and invitations).')
         if not c.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(req.member_id,)).fetchone():raise HTTPException(404,'Choose a member with a published profile.')
-        c.execute("INSERT OR IGNORE INTO chat_members VALUES(?,?,'invited')",(gid,req.member_id))
+        added=c.execute("INSERT OR IGNORE INTO chat_members VALUES(?,?,'invited')",(gid,req.member_id))
+        if added.rowcount:
+            queue_phone_alert(c,'invite:'+str(uuid.uuid4()),req.member_id,u['id'],'invite','CreditGenie: You have a new group invitation. Open Alerts to respond.',gid)
     return {'ok':True}
 
 
@@ -1123,6 +1197,8 @@ async def send_group_message(gid:int,req:GroupMessage,x_telegram_init_data:str=H
             if old['group_id']!=gid or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
             return {'ok':True,'id':old['id']}
         mid=c.execute('INSERT INTO chat_messages(group_id,user_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(gid,u['id'],req.body,str(req.request_id),now_iso())).lastrowid
+        for member in c.execute("SELECT user_id FROM chat_members WHERE group_id=? AND status='active'",(gid,)).fetchall():
+            queue_phone_alert(c,'group:'+str(mid),member['user_id'],u['id'],'group','CreditGenie: You have a new group message. Open Chats to read it.',gid)
     return {'ok':True,'id':mid}
 
 
@@ -1226,7 +1302,8 @@ async def direct_send(peer_id:int,req:GroupMessage,x_telegram_init_data:str=Head
         if old:
             if old['recipient_id']!=peer_id or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
             return {'ok':True}
-        c.execute('INSERT INTO direct_messages(sender_id,recipient_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(u['id'],peer_id,req.body,str(req.request_id),now_iso()))
+        mid=c.execute('INSERT INTO direct_messages(sender_id,recipient_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(u['id'],peer_id,req.body,str(req.request_id),now_iso())).lastrowid
+        queue_phone_alert(c,'direct:'+str(mid),peer_id,u['id'],'direct','CreditGenie: You have a new private message. Open Chats to read it.',mid)
     return {'ok':True}
 
 @api.post('/api/direct/{peer_id}/read')
@@ -1234,3 +1311,23 @@ async def direct_read(peer_id:int,req:ChatReadInput,x_telegram_init_data:str=Hea
     u=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as c:c.execute('UPDATE direct_messages SET read_at=? WHERE sender_id=? AND recipient_id=? AND id<=? AND read_at IS NULL',(now_iso(),peer_id,u['id'],req.through_id))
     return {'ok':True}
+
+
+
+class PhoneAlertPreference(BaseModel):
+    enabled: bool
+
+@api.get('/api/notifications/preferences')
+async def phone_alert_preferences(x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        pref=c.execute('SELECT enabled FROM notification_preferences WHERE user_id=?',(u['id'],)).fetchone()
+    return {'enabled':bool(pref['enabled']) if pref else True}
+
+@api.put('/api/notifications/preferences')
+async def set_phone_alert_preferences(req:PhoneAlertPreference,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('INSERT INTO notification_preferences VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled',(u['id'],int(req.enabled)))
+        if not req.enabled:c.execute("UPDATE phone_notifications SET status='skipped' WHERE user_id=? AND status='pending'",(u['id'],))
+    return {'enabled':req.enabled}
