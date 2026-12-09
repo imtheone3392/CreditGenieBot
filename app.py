@@ -165,6 +165,8 @@ def init_db():
         con.executescript(
             """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS post_comments(id INTEGER PRIMARY KEY,post_id INTEGER NOT NULL,user_id INTEGER NOT NULL,body TEXT NOT NULL,request_id TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(user_id,request_id));
+            CREATE INDEX IF NOT EXISTS idx_comments_post ON post_comments(post_id,id);
             CREATE TABLE IF NOT EXISTS member_private_phones(user_id INTEGER PRIMARY KEY,phone TEXT NOT NULL,updated_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS friendships(id INTEGER PRIMARY KEY,requester INTEGER NOT NULL,recipient INTEGER NOT NULL,low_id INTEGER NOT NULL,high_id INTEGER NOT NULL,status TEXT NOT NULL,updated_at TEXT NOT NULL,UNIQUE(low_id,high_id));
             CREATE TABLE IF NOT EXISTS notification_preferences(user_id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 1);
@@ -1081,6 +1083,7 @@ async def delete_profile_post(post_id:int,x_telegram_init_data:str=Header(defaul
     with db() as con:
         con.execute('BEGIN IMMEDIATE')
         if not con.execute('SELECT 1 FROM profile_posts WHERE id=? AND user_id=?',(post_id,user['id'])).fetchone():raise HTTPException(404,'Post not found.')
+        con.execute('DELETE FROM post_comments WHERE post_id=?',(post_id,))
         con.execute('DELETE FROM profile_likes WHERE post_id=?',(post_id,))
         con.execute('DELETE FROM profile_posts WHERE id=?',(post_id,))
     return {'ok':True}
@@ -1429,4 +1432,44 @@ async def save_member_phone(req:MemberPhoneInput,x_telegram_init_data:str=Header
     u=get_or_create_user(verify_init_data(x_telegram_init_data,require_phone=False))
     with db() as c:
         c.execute('INSERT INTO member_private_phones VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET phone=excluded.phone,updated_at=excluded.updated_at',(u['id'],req.phone,now_iso()))
+    return {'ok':True}
+
+
+
+def visible_comment_post(c,post_id,uid):
+    post=c.execute('SELECT user_id FROM profile_posts WHERE id=?',(post_id,)).fetchone()
+    if not post:raise HTTPException(404,'Post not found.')
+    require_visible_profile(c,post['user_id'],uid)
+    return post
+
+@api.get('/api/posts/{post_id}/comments')
+async def list_comments(post_id:int,page:int=Query(default=1,ge=1),x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        post=visible_comment_post(c,post_id,u['id'])
+        rows=c.execute("SELECT m.id,m.user_id,m.body,m.created_at,COALESCE(p.display_name,v.first_name,'Member') AS name FROM post_comments m JOIN users v ON v.id=m.user_id LEFT JOIN social_profiles p ON p.user_id=v.id WHERE m.post_id=? AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=v.telegram_id) ORDER BY m.id DESC LIMIT 21 OFFSET ?",(post_id,(page-1)*20)).fetchall()
+    return {'comments':[{**dict(r),'can_delete':r['user_id']==u['id'] or post['user_id']==u['id']} for r in rows[:20]],'has_more':len(rows)>20}
+
+@api.post('/api/posts/{post_id}/comments')
+async def add_comment(post_id:int,req:GroupMessage,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');post=visible_comment_post(c,post_id,u['id'])
+        old=c.execute('SELECT * FROM post_comments WHERE user_id=? AND request_id=?',(u['id'],str(req.request_id))).fetchone()
+        if old:
+            if old['post_id']!=post_id or old['body']!=req.body:raise HTTPException(409,'Comment reference already used.')
+            return {'ok':True,'id':old['id']}
+        mid=c.execute('INSERT INTO post_comments(post_id,user_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(post_id,u['id'],req.body,str(req.request_id),now_iso())).lastrowid
+        queue_phone_alert(c,'comment:'+str(mid),post['user_id'],u['id'],'comment','TMG CLUB: Someone commented on your post. Open your profile to read it.',post_id)
+    return {'ok':True,'id':mid}
+
+@api.delete('/api/posts/{post_id}/comments/{comment_id}')
+async def delete_comment(post_id:int,comment_id:int,x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE');post=visible_comment_post(c,post_id,u['id'])
+        row=c.execute('SELECT user_id FROM post_comments WHERE id=? AND post_id=?',(comment_id,post_id)).fetchone()
+        if not row:raise HTTPException(404,'Comment not found.')
+        if u['id'] not in (row['user_id'],post['user_id']):raise HTTPException(403,'Only the author or post owner can delete this comment.')
+        c.execute('DELETE FROM post_comments WHERE id=?',(comment_id,))
     return {'ok':True}
