@@ -464,7 +464,7 @@ async def start(
     if not MINI_APP_URL:
 
         await update.message.reply_text(
-            "CreditGenie is online, but "
+            "TMG CLUB is online, but "
             "MINI_APP_URL is not configured yet."
         )
 
@@ -474,7 +474,7 @@ async def start(
         [
             [
                 InlineKeyboardButton(
-                    "🧞 Open CreditGenie",
+                    "Open TMG CLUB",
                     web_app=WebAppInfo(
                         url=MINI_APP_URL
                     )
@@ -484,7 +484,7 @@ async def start(
     )
 
     await update.message.reply_text(
-        "🧞 CreditGenie\n\n"
+        "TMG CLUB\n\n"
         "Open the Mini App to manage "
         "your profile and community.",
         reply_markup=keyboard
@@ -502,7 +502,7 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     with db() as con:
         users = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     await update.message.reply_text(
-        f"🛠 CreditGenie Admin\n\nMembers: {users}\n\n"
+        f"🛠 TMG CLUB Admin\n\nMembers: {users}\n\n"
         "Open the Mini App's Admin Control Center to view members, send individual messages, and manage the community."
     )
 
@@ -555,7 +555,7 @@ async def deliver_phone_alert(row):
     status='skipped';delay=0
     if eligible:
         try:
-            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Open CreditGenie',web_app=WebAppInfo(url=MINI_APP_URL))]]) if MINI_APP_URL else None
+            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton('Open TMG CLUB',web_app=WebAppInfo(url=MINI_APP_URL))]]) if MINI_APP_URL else None
             await telegram_bot.bot.send_message(chat_id=recipient['telegram_id'],text=row['text'],parse_mode=None,disable_notification=False,reply_markup=keyboard)
             status='sent'
         except (Forbidden,BadRequest):
@@ -609,6 +609,11 @@ async def lifespan(
             logger.warning('Telegram initialization delayed; retrying connection')
             await asyncio.sleep(2 ** attempt)
 
+    try:
+        await telegram_bot.bot.set_my_name(name="TMG CLUB")
+    except TelegramError:
+        logger.warning("Could not update Telegram bot display name")
+
     await telegram_bot.start()
 
     if telegram_bot.updater:
@@ -643,7 +648,7 @@ async def lifespan(
 # -------------------------------------------------
 
 api = FastAPI(
-    title="CreditGenie",
+    title="TMG CLUB",
     lifespan=lifespan
 )
 
@@ -657,7 +662,7 @@ async def root():
 
     return {
         "ok": True,
-        "service": "CreditGenie"
+        "service": "TMG CLUB"
     }
 
 
@@ -815,7 +820,7 @@ async def admin_message_member(
             chat_id=member["telegram_id"], text=req.message, parse_mode=None,
         )
     except Forbidden:
-        raise HTTPException(status_code=409, detail="This member blocked the bot or has not allowed messages. Ask them to open CreditGenieBot and press Start.")
+        raise HTTPException(status_code=409, detail="This member blocked the bot or has not allowed messages. Ask them to open TMG CLUB and press Start.")
     except BadRequest:
         raise HTTPException(status_code=400, detail="Telegram could not accept this message. Check the message and ask the member to press Start in the bot.")
     except RetryAfter as exc:
@@ -1080,7 +1085,7 @@ async def like_profile_post(post_id:int,req:ProfileLikeInput,x_telegram_init_dat
         require_visible_profile(con,post['user_id'],user['id'])
         if req.liked:
             added=con.execute('INSERT OR IGNORE INTO profile_likes VALUES(?,?)',(post_id,user['id']))
-            if added.rowcount:queue_phone_alert(con,'like:'+str(post_id)+':'+str(user['id']),post['user_id'],user['id'],'like','CreditGenie: Someone liked your post. Open your profile to see it.',post_id)
+            if added.rowcount:queue_phone_alert(con,'like:'+str(post_id)+':'+str(user['id']),post['user_id'],user['id'],'like','TMG CLUB: Someone liked your post. Open your profile to see it.',post_id)
         else:con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,user['id']))
     return {'ok':True}
 
@@ -1154,7 +1159,7 @@ async def invite_group(gid:int,req:GroupInvite,x_telegram_init_data:str=Header(d
         if not c.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(req.member_id,)).fetchone():raise HTTPException(404,'Choose a member with a published profile.')
         added=c.execute("INSERT OR IGNORE INTO chat_members VALUES(?,?,'invited')",(gid,req.member_id))
         if added.rowcount:
-            queue_phone_alert(c,'invite:'+str(uuid.uuid4()),req.member_id,u['id'],'invite','CreditGenie: You have a new group invitation. Open Alerts to respond.',gid)
+            queue_phone_alert(c,'invite:'+str(uuid.uuid4()),req.member_id,u['id'],'invite','TMG CLUB: You have a new group invitation. Open Alerts to respond.',gid)
     return {'ok':True}
 
 
@@ -1209,7 +1214,7 @@ async def send_group_message(gid:int,req:GroupMessage,x_telegram_init_data:str=H
             return {'ok':True,'id':old['id']}
         mid=c.execute('INSERT INTO chat_messages(group_id,user_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(gid,u['id'],req.body,str(req.request_id),now_iso())).lastrowid
         for member in c.execute("SELECT user_id FROM chat_members WHERE group_id=? AND status='active'",(gid,)).fetchall():
-            queue_phone_alert(c,'group:'+str(mid),member['user_id'],u['id'],'group','CreditGenie: You have a new group message. Open Chats to read it.',gid)
+            queue_phone_alert(c,'group:'+str(mid),member['user_id'],u['id'],'group','TMG CLUB: You have a new group message. Open Chats to read it.',gid)
     return {'ok':True,'id':mid}
 
 
@@ -1314,7 +1319,7 @@ async def direct_send(peer_id:int,req:GroupMessage,x_telegram_init_data:str=Head
             if old['recipient_id']!=peer_id or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
             return {'ok':True}
         mid=c.execute('INSERT INTO direct_messages(sender_id,recipient_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(u['id'],peer_id,req.body,str(req.request_id),now_iso())).lastrowid
-        queue_phone_alert(c,'direct:'+str(mid),peer_id,u['id'],'direct','CreditGenie: You have a new private message. Open Chats to read it.',mid)
+        queue_phone_alert(c,'direct:'+str(mid),peer_id,u['id'],'direct','TMG CLUB: You have a new private message. Open Chats to read it.',mid)
     return {'ok':True}
 
 @api.post('/api/direct/{peer_id}/read')
