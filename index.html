@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>CreditGenie</title>
+<title>TMG CLUB</title>
 
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 
@@ -514,7 +514,7 @@ body.light-home{background:#f0f2f5;color:#17191c;--line:#e4e6eb;--muted:#65676b}
   <div class="logo">🧞</div>
 
   <div>
-    <h1>CreditGenie</h1>
+    <h1>TMG CLUB</h1>
     <p>Your people. Your page. Your vibe.</p>
     <p id="account"></p>
     <p id="status" role="status"></p>
@@ -525,10 +525,10 @@ body.light-home{background:#f0f2f5;color:#17191c;--line:#e4e6eb;--muted:#65676b}
 <section id="feedSection" class="card">
 <form id="homePostForm" class="home-block"><div class="home-composer-row"><span id="homeAvatar" aria-hidden="true"></span><textarea id="homeBody" maxlength="2000" required placeholder="What's on your mind?" aria-label="Write a post"></textarea></div><div class="actions"><small id="homePrivacy">Posts follow your profile's privacy setting.</small><button id="homePublish" type="submit">Post</button></div><p id="homePostStatus" role="status"></p></form>
 <div class="home-block"><div class="home-section-heading"><h2>Meet your community</h2><button type="button" data-screen="people">See all ›</button></div><div id="homeMembers" class="home-members" aria-label="Community members"></div></div>
-<div class="home-section-heading" style="padding:0 16px"><h2>Latest posts</h2><button type="button" id="feedRefresh">Refresh</button></div><div id="communityFeed"></div><div class="actions"><button id="feedPrev" type="button">Previous</button><button id="feedNext" type="button">Next</button></div></section><section id="alertsSection" class="card" hidden><h2>Notifications</h2><div style="padding:14px 0;border-bottom:1px solid var(--line);margin-bottom:16px"><h3>Phone alerts</h3><p class="help">Get Telegram alerts for private messages, group messages, invitations and post likes, even with this app closed. Allow notifications for Telegram in your phone settings and unmute CreditGenieBot.</p><div class="actions"><button type="button" id="enablePhoneAlerts">Enable phone alerts</button><button type="button" id="disablePhoneAlerts">Turn off alerts</button></div><p id="phoneAlertStatus" role="status"></p></div><p class="help">New messages and invitations. Open a chat to read it.</p><div id="alertsList"></div><p id="alertsStatus" role="status"></p></section><section class="card" id="socialSection">
+<div class="home-section-heading" style="padding:0 16px"><h2>Latest posts</h2><button type="button" id="feedRefresh">Refresh</button></div><div id="communityFeed"></div><div class="actions"><button id="feedPrev" type="button">Previous</button><button id="feedNext" type="button">Next</button></div></section><section id="alertsSection" class="card" hidden><h2>Notifications</h2><div style="padding:14px 0;border-bottom:1px solid var(--line);margin-bottom:16px"><h3>Phone alerts</h3><p class="help">Get Telegram alerts for private messages, group messages, invitations and post likes, even with this app closed. Allow notifications for Telegram in your phone settings and unmute TMG CLUB.</p><div class="actions"><button type="button" id="enablePhoneAlerts">Enable phone alerts</button><button type="button" id="disablePhoneAlerts">Turn off alerts</button></div><p id="phoneAlertStatus" role="status"></p></div><p class="help">New messages and invitations. Open a chat to read it.</p><div id="alertsList"></div><p id="alertsStatus" role="status"></p></section><section class="card" id="socialSection">
 <div class="social-kicker">WELCOME TO YOUR SPOT</div>
 <h2 class="social-intro">Your world.<br>Your people.</h2>
-<p class="help">Make your own corner of CreditGenie. Pick your look, tell your story, meet the members.</p>
+<p class="help">Make your own corner of TMG CLUB. Pick your look, tell your story, meet the members.</p>
 <nav class="social-nav" aria-label="Profiles"><button id="myPageBtn" type="button">MY PROFILE</button><button id="editPageBtn" type="button" class="btn-blue">EDIT PROFILE</button><button id="browsePagesBtn" type="button" class="btn-blue">MEET MEMBERS</button></nav>
 <div id="socialStatus" role="status" aria-live="polite"></div>
 <div id="profileView"></div>
@@ -594,7 +594,7 @@ body.light-home{background:#f0f2f5;color:#17191c;--line:#e4e6eb;--muted:#65676b}
   </div>
   <div id="admin-page-messages" class="section-gap">
     <h2>MEMBER INBOX</h2>
-    <p class="help">Members send messages and attachments directly to CreditGenieBot in Telegram. Open a conversation and select VIEW ATTACHMENT to preview or download a file (up to 20 MB). Attachments sent before attachment support was added must be resent.</p>
+    <p class="help">Members send messages and attachments directly to TMG CLUB in Telegram. Open a conversation and select VIEW ATTACHMENT to preview or download a file (up to 20 MB). Attachments sent before attachment support was added must be resent.</p>
     <button type="button" class="btn-small btn-blue" id="refreshInboxBtn">REFRESH INBOX</button>
     <div id="inboxStatus" class="status" role="status"></div>
     <div id="inboxThreads"></div>
@@ -1454,8 +1454,8 @@ async function loadFeed(page=1){const request=++homeFeedRequest;if(ownSocialProf
 $('homeComposeShortcut').onclick=()=>{setAppScreen('home',false);window.scrollTo({top:0,behavior:'smooth'});$('homeBody').focus();};
 $('homePostForm').onsubmit=async e=>{e.preventDefault();if(homePublishing||!$('homeBody').value.trim())return;homePublishing=true;$('homePublish').disabled=true;$('homePostStatus').textContent='Posting…';try{await api('/api/profiles/me/posts',{method:'POST',body:JSON.stringify({body:$('homeBody').value.trim()})});$('homeBody').value='';$('homePostStatus').textContent=ownSocialProfile?.published?'Posted to your community.':'Saved to your private profile.';await loadFeed();}catch(err){$('homePostStatus').textContent=err.message;}finally{homePublishing=false;$('homePublish').disabled=false;}};
 async function loadPhoneAlertPreference(){try{const p=await api('/api/notifications/preferences');$('phoneAlertStatus').textContent=p.enabled?'Alerts are on. Enable Telegram permission if you are not receiving them.':'Phone alerts are off.';}catch(e){$('phoneAlertStatus').textContent=e.message;}}
-async function savePhoneAlertPreference(enabled){await api('/api/notifications/preferences',{method:'PUT',body:JSON.stringify({enabled})});$('phoneAlertStatus').textContent=enabled?'Alerts enabled. Keep CreditGenieBot unmuted and allow Telegram notifications on your phone.':'Phone alerts are off.';}
-$('enablePhoneAlerts').onclick=async()=>{const button=$('enablePhoneAlerts');button.disabled=true;try{if(tg?.requestWriteAccess&&tg.isVersionAtLeast?.('6.9')){const allowed=await new Promise(resolve=>tg.requestWriteAccess(resolve));if(!allowed){$('phoneAlertStatus').textContent='Permission was not granted. Allow CreditGenieBot to message you to receive alerts.';return;}}else{$('phoneAlertStatus').textContent='Open CreditGenieBot in Telegram and press Start, then allow Telegram notifications in your phone settings.';}await savePhoneAlertPreference(true);}catch(e){$('phoneAlertStatus').textContent=e.message;}finally{button.disabled=false;}};
+async function savePhoneAlertPreference(enabled){await api('/api/notifications/preferences',{method:'PUT',body:JSON.stringify({enabled})});$('phoneAlertStatus').textContent=enabled?'Alerts enabled. Keep TMG CLUB unmuted and allow Telegram notifications on your phone.':'Phone alerts are off.';}
+$('enablePhoneAlerts').onclick=async()=>{const button=$('enablePhoneAlerts');button.disabled=true;try{if(tg?.requestWriteAccess&&tg.isVersionAtLeast?.('6.9')){const allowed=await new Promise(resolve=>tg.requestWriteAccess(resolve));if(!allowed){$('phoneAlertStatus').textContent='Permission was not granted. Allow TMG CLUB to message you to receive alerts.';return;}}else{$('phoneAlertStatus').textContent='Open TMG CLUB in Telegram and press Start, then allow Telegram notifications in your phone settings.';}await savePhoneAlertPreference(true);}catch(e){$('phoneAlertStatus').textContent=e.message;}finally{button.disabled=false;}};
 $('disablePhoneAlerts').onclick=async()=>{const button=$('disablePhoneAlerts');button.disabled=true;try{await savePhoneAlertPreference(false);}catch(e){$('phoneAlertStatus').textContent=e.message;}finally{button.disabled=false;}};
 async function loadAlerts(){if(alertsBusy||!currentUser)return;alertsBusy=true;try{const d=await api('/api/alerts');for(const id of ['alertBadge','chatBadge']){const n=id==='alertBadge'?d.total:d.alerts.filter(a=>a.kind!=='admin').reduce((n,a)=>n+a.count,0);$(id).hidden=!n;$(id).textContent=n>99?'99+':n;}$('alertsList').innerHTML=d.alerts.map(a=>`<button type="button" class="alert-row" data-alert-kind="${a.kind}" data-alert-group="${a.group_id||0}"><b>${esc(a.title)}</b><br>${a.kind==='invite'?'Group invitation':Number(a.count)+' unread messages'}</button>`).join('')||'<p>You’re all caught up.</p>';if(lastAlertTotal!==null&&d.total>lastAlertTotal&&appScreen!=='alerts'){clearTimeout(toastTimer);$('appToast').textContent='New activity — open Alerts to catch up.';$('appToast').hidden=false;toastTimer=setTimeout(()=>$('appToast').hidden=true,4500);}lastAlertTotal=d.total;}catch(e){$('alertsStatus').textContent=e.message;}finally{alertsBusy=false;}}
 document.querySelectorAll('[data-screen]').forEach(b=>b.onclick=()=>setAppScreen(b.dataset.screen));$('feedRefresh').onclick=()=>loadFeed();$('feedPrev').onclick=()=>loadFeed(feedPage-1);$('feedNext').onclick=()=>loadFeed(feedPage+1);
