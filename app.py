@@ -1660,7 +1660,14 @@ class MemberPhoneInput(BaseModel):
     @classmethod
     def normalize(cls,v):
         v=re.sub(r'[\s().-]','',v)
-        if not re.fullmatch(r'\+[1-9][0-9]{6,14}',v):raise ValueError('Enter a valid phone number with country code, such as +1 702 555 0123.')
+        if re.fullmatch(r'[2-9][0-9]{9}', v):
+            v = '+1' + v
+        elif v.startswith('00'):
+            v = '+' + v[2:]
+        elif not v.startswith('+'):
+            v = '+' + v
+        if not re.fullmatch(r'\+[1-9][0-9]{6,14}', v):
+            raise ValueError('Enter a valid phone number including the country code. The + is optional.')
         return v
 
 @api.put('/api/me/phone')
