@@ -258,6 +258,11 @@ def init_db():
         )
 
         con.execute("BEGIN IMMEDIATE")
+        for table in ('direct_messages', 'chat_messages'):
+            columns = {row['name'] for row in con.execute(f'PRAGMA table_info({table})')}
+            if 'image' not in columns:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN image TEXT NOT NULL DEFAULT ''")
+
         post_columns = {row['name'] for row in con.execute('PRAGMA table_info(profile_posts)')}
         if 'image' not in post_columns:
             con.execute("ALTER TABLE profile_posts ADD COLUMN image TEXT NOT NULL DEFAULT ''")
@@ -1083,7 +1088,7 @@ def valid_social_image(value):
 Reaction = Literal['like', 'love', 'laugh', 'wow', 'sad', 'support']
 
 
-class ProfilePostInput(BaseModel):
+class TextOrPhoto(BaseModel):
     model_config = {'extra':'forbid'}
     body: str = Field(default='', max_length=2000)
     image: str = Field(default='', max_length=410000)
@@ -1099,6 +1104,10 @@ class ProfilePostInput(BaseModel):
         if not self.body and not self.image:
             raise ValueError('Write something or add a photo.')
         return self
+
+
+class ProfilePostInput(TextOrPhoto):
+    pass
 
 
 class PostEditInput(BaseModel):
@@ -1253,14 +1262,8 @@ class GroupCreateWithMembers(GroupCreate):
 class GroupInvite(BaseModel):
     member_id:int=Field(gt=0)
 
-class GroupMessage(BaseModel):
-    body:str=Field(min_length=1,max_length=2000)
-    request_id:uuid.UUID
-    @field_validator('body')
-    @classmethod
-    def clean(cls,v):
-        if not v.strip():raise ValueError('Write a message.')
-        return v.strip()
+class GroupMessage(TextOrPhoto):
+    request_id: uuid.UUID
 
 
 def group_access(con,gid,uid,owner=False):
@@ -1349,11 +1352,11 @@ async def delete_group(gid:int,x_telegram_init_data:str=Header(default='')):
 
 
 @api.get('/api/groups/{gid}/messages')
-async def group_messages(gid:int,before:int=Query(default=0,ge=0),x_telegram_init_data:str=Header(default='')):
+async def group_messages(gid:int,before:int=Query(default=0,ge=0),x_telegram_init_data:str=Header(default=''),images_after:int=Query(default=0,ge=0,le=9223372036854775807)):
     u=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as c:
         group_access(c,gid,u['id'])
-        rows=c.execute("SELECT m.id,m.user_id,m.body,m.created_at,COALESCE(p.display_name,u.first_name,'Member') AS name FROM chat_messages m JOIN users u ON u.id=m.user_id LEFT JOIN social_profiles p ON p.user_id=m.user_id WHERE m.group_id=? AND (?=0 OR m.id<?) ORDER BY m.id DESC LIMIT 50",(gid,before,before)).fetchall()
+        rows=c.execute("SELECT m.id,m.user_id,m.body,CASE WHEN m.id>? THEN m.image END AS image,m.created_at,COALESCE(p.display_name,u.first_name,'Member') AS name FROM chat_messages m JOIN users u ON u.id=m.user_id LEFT JOIN social_profiles p ON p.user_id=m.user_id WHERE m.group_id=? AND (?=0 OR m.id<?) ORDER BY m.id DESC LIMIT 50",(images_after,gid,before,before)).fetchall()
     return {'messages':[dict(r) for r in reversed(rows)]}
 
 
@@ -1364,9 +1367,9 @@ async def send_group_message(gid:int,req:GroupMessage,x_telegram_init_data:str=H
         c.execute('BEGIN IMMEDIATE');group_access(c,gid,u['id'])
         old=c.execute('SELECT * FROM chat_messages WHERE user_id=? AND request_id=?',(u['id'],str(req.request_id))).fetchone()
         if old:
-            if old['group_id']!=gid or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
+            if old['group_id']!=gid or old['body']!=req.body or old['image']!=req.image:raise HTTPException(409,'Message reference already used.')
             return {'ok':True,'id':old['id']}
-        mid=c.execute('INSERT INTO chat_messages(group_id,user_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(gid,u['id'],req.body,str(req.request_id),now_iso())).lastrowid
+        mid=c.execute('INSERT INTO chat_messages(group_id,user_id,body,image,request_id,created_at) VALUES(?,?,?,?,?,?)',(gid,u['id'],req.body,req.image,str(req.request_id),now_iso())).lastrowid
         for member in c.execute("SELECT user_id FROM chat_members WHERE group_id=? AND status='active'",(gid,)).fetchall():
             queue_phone_alert(c,'group:'+str(mid),member['user_id'],u['id'],'group','TMG CLUB: You have a new group message. Open Chats to read it.',gid)
     return {'ok':True,'id':mid}
@@ -1538,19 +1541,19 @@ async def delete_story(story_id:int,x_telegram_init_data:str=Header(default=''))
 async def direct_inbox(x_telegram_init_data:str=Header(default='')):
     u=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as c:
-        rows=c.execute("SELECT d.*,CASE WHEN d.sender_id=? THEN d.recipient_id ELSE d.sender_id END AS peer_id FROM direct_messages d WHERE d.id IN (SELECT MAX(id) FROM direct_messages WHERE sender_id=? OR recipient_id=? GROUP BY CASE WHEN sender_id=? THEN recipient_id ELSE sender_id END) ORDER BY d.id DESC LIMIT 100",(u['id'],u['id'],u['id'],u['id'])).fetchall()
+        rows=c.execute("SELECT d.id,d.body,d.created_at,CASE WHEN d.sender_id=? THEN d.recipient_id ELSE d.sender_id END AS peer_id FROM direct_messages d WHERE d.id IN (SELECT MAX(id) FROM direct_messages WHERE sender_id=? OR recipient_id=? GROUP BY CASE WHEN sender_id=? THEN recipient_id ELSE sender_id END) ORDER BY d.id DESC LIMIT 100",(u['id'],u['id'],u['id'],u['id'])).fetchall()
         result=[]
         for r in rows:
             peer=c.execute("SELECT COALESCE(p.display_name,u.first_name,'Member') AS name FROM users u LEFT JOIN social_profiles p ON p.user_id=u.id WHERE u.id=?",(r['peer_id'],)).fetchone()
             unread=c.execute('SELECT COUNT(*) FROM direct_messages WHERE sender_id=? AND recipient_id=? AND read_at IS NULL',(r['peer_id'],u['id'])).fetchone()[0]
-            result.append({'peer_id':r['peer_id'],'name':peer['name'] if peer else 'Member','body':r['body'],'created_at':r['created_at'],'unread':unread})
+            result.append({'peer_id':r['peer_id'],'name':peer['name'] if peer else 'Member','body':r['body'] or '📷 Photo','created_at':r['created_at'],'unread':unread})
     return {'threads':result}
 
 @api.get('/api/direct/{peer_id}')
-async def direct_history(peer_id:int,before:int=Query(default=0,ge=0),x_telegram_init_data:str=Header(default='')):
+async def direct_history(peer_id:int,before:int=Query(default=0,ge=0),x_telegram_init_data:str=Header(default=''),images_after:int=Query(default=0,ge=0,le=9223372036854775807)):
     u=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as c:
-        rows=c.execute('SELECT id,sender_id,body,created_at,read_at FROM direct_messages WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND (?=0 OR id<?) ORDER BY id DESC LIMIT 50',(u['id'],peer_id,peer_id,u['id'],before,before)).fetchall()
+        rows=c.execute('SELECT id,sender_id,body,CASE WHEN id>? THEN image END AS image,created_at,read_at FROM direct_messages WHERE ((sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?)) AND (?=0 OR id<?) ORDER BY id DESC LIMIT 50',(images_after,u['id'],peer_id,peer_id,u['id'],before,before)).fetchall()
     return {'messages':[dict(r) for r in reversed(rows)]}
 
 @api.post('/api/direct/{peer_id}')
@@ -1565,9 +1568,9 @@ async def direct_send(peer_id:int,req:GroupMessage,x_telegram_init_data:str=Head
         if not known and not c.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(peer_id,)).fetchone():raise HTTPException(404,'Choose a published member profile.')
         old=c.execute('SELECT * FROM direct_messages WHERE sender_id=? AND request_id=?',(u['id'],str(req.request_id))).fetchone()
         if old:
-            if old['recipient_id']!=peer_id or old['body']!=req.body:raise HTTPException(409,'Message reference already used.')
+            if old['recipient_id']!=peer_id or old['body']!=req.body or old['image']!=req.image:raise HTTPException(409,'Message reference already used.')
             return {'ok':True}
-        mid=c.execute('INSERT INTO direct_messages(sender_id,recipient_id,body,request_id,created_at) VALUES(?,?,?,?,?)',(u['id'],peer_id,req.body,str(req.request_id),now_iso())).lastrowid
+        mid=c.execute('INSERT INTO direct_messages(sender_id,recipient_id,body,image,request_id,created_at) VALUES(?,?,?,?,?,?)',(u['id'],peer_id,req.body,req.image,str(req.request_id),now_iso())).lastrowid
         queue_phone_alert(c,'direct:'+str(mid),peer_id,u['id'],'direct','TMG CLUB: You have a new private message. Open Chats to read it.',mid)
     return {'ok':True}
 
