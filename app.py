@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Query
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from telegram.error import Forbidden, BadRequest, RetryAfter, TimedOut, NetworkError, TelegramError
 
 from telegram import (
@@ -201,6 +201,22 @@ def init_db():
                 post_id INTEGER NOT NULL REFERENCES profile_posts(id),
                 user_id INTEGER NOT NULL REFERENCES users(id), PRIMARY KEY(post_id,user_id)
             );
+            CREATE TABLE IF NOT EXISTS post_activity(
+                user_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, kind TEXT NOT NULL,
+                post_id INTEGER NOT NULL, event_key TEXT NOT NULL, created_at TEXT NOT NULL,
+                read_at TEXT, PRIMARY KEY(user_id,event_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_post_activity_user ON post_activity(user_id,read_at,created_at DESC);
+            CREATE TABLE IF NOT EXISTS saved_posts(
+                user_id INTEGER NOT NULL, post_id INTEGER NOT NULL, saved_at TEXT NOT NULL,
+                PRIMARY KEY(user_id,post_id)
+            );
+            CREATE TABLE IF NOT EXISTS member_stories(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+                caption TEXT NOT NULL DEFAULT '', image TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL, expires_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_story_expiry ON member_stories(expires_at,id);
             CREATE TABLE IF NOT EXISTS social_profiles(
                 user_id INTEGER PRIMARY KEY REFERENCES users(id),
                 display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '',
@@ -242,6 +258,14 @@ def init_db():
         )
 
         con.execute("BEGIN IMMEDIATE")
+        post_columns = {row['name'] for row in con.execute('PRAGMA table_info(profile_posts)')}
+        if 'image' not in post_columns:
+            con.execute("ALTER TABLE profile_posts ADD COLUMN image TEXT NOT NULL DEFAULT ''")
+        if 'edited_at' not in post_columns:
+            con.execute("ALTER TABLE profile_posts ADD COLUMN edited_at TEXT")
+        like_columns = {row['name'] for row in con.execute('PRAGMA table_info(profile_likes)')}
+        if 'reaction' not in like_columns:
+            con.execute("ALTER TABLE profile_likes ADD COLUMN reaction TEXT NOT NULL DEFAULT 'like'")
         message_columns = {row['name'] for row in con.execute('PRAGMA table_info(member_messages)')}
         if 'attachment_json' not in message_columns:
             con.execute("ALTER TABLE member_messages ADD COLUMN attachment_json TEXT")
@@ -545,6 +569,9 @@ telegram_bot.add_handler(
 # Durable phone alert outbox: event and notification commit together.
 def queue_phone_alert(con,event_key,user_id,actor_id,kind,text,context_id=0):
     if user_id==actor_id:return
+    if kind in ('like','comment'):
+        con.execute('INSERT OR IGNORE INTO post_activity(user_id,actor_id,kind,post_id,event_key,created_at) VALUES(?,?,?,?,?,?)',
+                    (user_id,actor_id,kind,context_id,event_key,now_iso()))
     pref=con.execute('SELECT enabled FROM notification_preferences WHERE user_id=?',(user_id,)).fetchone()
     if pref and not pref['enabled']:return
     con.execute('INSERT OR IGNORE INTO phone_notifications(event_key,user_id,actor_id,kind,context_id,text,created_at) VALUES(?,?,?,?,?,?,?)',
@@ -1019,11 +1046,12 @@ async def save_profile(req: SocialProfileInput, x_telegram_init_data: str = Head
 
 
 @api.get('/api/profiles')
-async def browse_profiles(page: int = Query(default=1,ge=1,le=1000000),x_telegram_init_data: str = Header(default='')):
+async def browse_profiles(page: int = Query(default=1,ge=1,le=1000000),q:str=Query(default='',max_length=60),x_telegram_init_data: str = Header(default='')):
     verify_init_data(x_telegram_init_data)
     with db() as con:
-        rows=con.execute('SELECT * FROM social_profiles WHERE published=1 ORDER BY updated_at DESC,user_id LIMIT 12 OFFSET ?',((page-1)*12,)).fetchall()
-        total=con.execute('SELECT COUNT(*) FROM social_profiles WHERE published=1').fetchone()[0]
+        where='WHERE published=1 AND instr(lower(display_name),lower(?))>0'
+        rows=con.execute('SELECT * FROM social_profiles '+where+' ORDER BY updated_at DESC,user_id LIMIT 12 OFFSET ?',(q.strip(),(page-1)*12)).fetchall()
+        total=con.execute('SELECT COUNT(*) FROM social_profiles '+where,(q.strip(),)).fetchone()[0]
     return {'profiles':[social_view(r) for r in rows],'total':total,'page':page}
 
 
@@ -1036,24 +1064,86 @@ async def view_profile(member_id: int,x_telegram_init_data: str = Header(default
     return social_view(row)
 
 
+# Social feed upgrades are additive; existing text posts and likes remain valid.
+def valid_social_image(value):
+    if not value:
+        return ''
+    prefix = 'data:image/jpeg;base64,'
+    if not value.startswith(prefix):
+        raise ValueError('Choose a JPEG photo.')
+    try:
+        data = base64.b64decode(value[len(prefix):], validate=True)
+    except (ValueError, binascii.Error):
+        raise ValueError('Invalid photo.')
+    if len(data) > 300000 or not data.startswith(b'\xff\xd8\xff') or not data.endswith(b'\xff\xd9'):
+        raise ValueError('Photo is invalid or too large.')
+    return value
+
+
+Reaction = Literal['like', 'love', 'laugh', 'wow', 'sad', 'support']
+
+
 class ProfilePostInput(BaseModel):
     model_config = {'extra':'forbid'}
-    body: str = Field(min_length=1,max_length=2000)
-    @field_validator('body')
+    body: str = Field(default='', max_length=2000)
+    image: str = Field(default='', max_length=410000)
+
+    @field_validator('image')
     @classmethod
-    def nonblank(cls,value):
-        if not value.strip(): raise ValueError('Write something first.')
-        return value.strip()
+    def photo(cls, value):
+        return valid_social_image(value)
+
+    @model_validator(mode='after')
+    def nonblank(self):
+        self.body = self.body.strip()
+        if not self.body and not self.image:
+            raise ValueError('Write something or add a photo.')
+        return self
+
+
+class PostEditInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    body: str = Field(max_length=2000)
+
 
 class ProfileLikeInput(BaseModel):
     liked: bool
     model_config = {'extra':'forbid'}
 
 
+class ReactionInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    reaction: Reaction | None
+
+
+class SavedInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    saved: bool
+
+
 def require_visible_profile(con,owner,viewer):
-    if owner==viewer: return
-    if not con.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(owner,)).fetchone():
+    if owner==viewer:
+        return
+    if not con.execute("""SELECT 1 FROM social_profiles s JOIN users u ON u.id=s.user_id
+        WHERE s.user_id=? AND s.published=1
+        AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)""",(owner,)).fetchone():
         raise HTTPException(404,'This page is private or unavailable.')
+
+
+def post_view(con, row, viewer_id):
+    result = dict(row)
+    counts = con.execute("""SELECT l.reaction,COUNT(*) AS n FROM profile_likes l
+        JOIN users u ON u.id=l.user_id WHERE l.post_id=?
+        AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)
+        GROUP BY l.reaction""", (row['id'],)).fetchall()
+    reactions = {r['reaction']:r['n'] for r in counts}
+    mine = con.execute('SELECT reaction FROM profile_likes WHERE post_id=? AND user_id=?',(row['id'],viewer_id)).fetchone()
+    result.update(reactions=reactions, likes=sum(reactions.values()), liked=bool(mine),
+        reaction=mine['reaction'] if mine else None,
+        saved=bool(con.execute('SELECT 1 FROM saved_posts WHERE post_id=? AND user_id=?',(row['id'],viewer_id)).fetchone()),
+        comment_count=con.execute("""SELECT COUNT(*) FROM post_comments c JOIN users u ON u.id=c.user_id
+            WHERE c.post_id=? AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)""",(row['id'],)).fetchone()[0])
+    return result
 
 
 @api.get('/api/profiles/{member_id}/posts')
@@ -1061,20 +1151,31 @@ async def profile_posts(member_id:int,page:int=Query(default=1,ge=1,le=1000000),
     user=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as con:
         require_visible_profile(con,member_id,user['id'])
-        rows=con.execute("""SELECT p.*,
-            (SELECT COUNT(*) FROM profile_likes l WHERE l.post_id=p.id) AS likes,
-            EXISTS(SELECT 1 FROM profile_likes l WHERE l.post_id=p.id AND l.user_id=?) AS liked
-            FROM profile_posts p WHERE p.user_id=? ORDER BY p.id DESC LIMIT 20 OFFSET ?""",(user['id'],member_id,(page-1)*20)).fetchall()
+        rows=con.execute('SELECT * FROM profile_posts WHERE user_id=? ORDER BY id DESC LIMIT 20 OFFSET ?', (member_id,(page-1)*20)).fetchall()
         total=con.execute('SELECT COUNT(*) FROM profile_posts WHERE user_id=?',(member_id,)).fetchone()[0]
-    return {'posts':[dict(r) for r in rows],'total':total,'page':page}
+        posts=[post_view(con,r,user['id']) for r in rows]
+    return {'posts':posts,'total':total,'page':page}
 
 
 @api.post('/api/profiles/me/posts')
 async def publish_profile_post(req:ProfilePostInput,x_telegram_init_data:str=Header(default='')):
     user=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as con:
-        cur=con.execute('INSERT INTO profile_posts(user_id,body,created_at) VALUES(?,?,?)',(user['id'],req.body,now_iso()))
+        cur=con.execute('INSERT INTO profile_posts(user_id,body,image,created_at) VALUES(?,?,?,?)',(user['id'],req.body,req.image,now_iso()))
     return {'ok':True,'id':cur.lastrowid}
+
+
+@api.patch('/api/profile-posts/{post_id}')
+async def edit_profile_post(post_id:int,req:PostEditInput,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        con.execute('BEGIN IMMEDIATE')
+        row=con.execute('SELECT * FROM profile_posts WHERE id=? AND user_id=?',(post_id,user['id'])).fetchone()
+        if not row:raise HTTPException(404,'Post not found.')
+        body=req.body.strip()
+        if not body and not row['image']:raise HTTPException(422,'Write something first.')
+        con.execute('UPDATE profile_posts SET body=?,edited_at=? WHERE id=?',(body,now_iso(),post_id))
+    return {'ok':True}
 
 
 @api.delete('/api/profile-posts/{post_id}')
@@ -1085,8 +1186,26 @@ async def delete_profile_post(post_id:int,x_telegram_init_data:str=Header(defaul
         if not con.execute('SELECT 1 FROM profile_posts WHERE id=? AND user_id=?',(post_id,user['id'])).fetchone():raise HTTPException(404,'Post not found.')
         con.execute('DELETE FROM post_comments WHERE post_id=?',(post_id,))
         con.execute('DELETE FROM profile_likes WHERE post_id=?',(post_id,))
+        con.execute('DELETE FROM saved_posts WHERE post_id=?',(post_id,))
+        con.execute('DELETE FROM post_activity WHERE post_id=?',(post_id,))
         con.execute('DELETE FROM profile_posts WHERE id=?',(post_id,))
     return {'ok':True}
+
+
+def set_post_reaction(con, post_id, uid, reaction):
+    post=visible_comment_post(con,post_id,uid)
+    if reaction is None:
+        con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,uid))
+    else:
+        exists=con.execute('SELECT 1 FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,uid)).fetchone()
+        con.execute("""INSERT INTO profile_likes(post_id,user_id,reaction) VALUES(?,?,?)
+            ON CONFLICT(post_id,user_id) DO UPDATE SET reaction=excluded.reaction""",(post_id,uid,reaction))
+        if not exists:
+            queue_phone_alert(con,f'like:{post_id}:{uid}',post['user_id'],uid,'like',
+                'TMG CLUB: Someone reacted to your post. Open your profile to see it.',post_id)
+    row=con.execute('SELECT * FROM profile_posts WHERE id=?',(post_id,)).fetchone()
+    view=post_view(con,row,uid)
+    return {key:view[key] for key in ('likes','liked','reaction','reactions')}
 
 
 @api.put('/api/profile-posts/{post_id}/like')
@@ -1094,16 +1213,30 @@ async def like_profile_post(post_id:int,req:ProfileLikeInput,x_telegram_init_dat
     user=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as con:
         con.execute('BEGIN IMMEDIATE')
-        post=con.execute('SELECT user_id FROM profile_posts WHERE id=?',(post_id,)).fetchone()
-        if not post:raise HTTPException(404,'Post not found.')
-        require_visible_profile(con,post['user_id'],user['id'])
-        if req.liked:
-            added=con.execute('INSERT OR IGNORE INTO profile_likes VALUES(?,?)',(post_id,user['id']))
-            if added.rowcount:queue_phone_alert(con,'like:'+str(post_id)+':'+str(user['id']),post['user_id'],user['id'],'like','TMG CLUB: Someone liked your post. Open your profile to see it.',post_id)
-        else:con.execute('DELETE FROM profile_likes WHERE post_id=? AND user_id=?',(post_id,user['id']))
-    return {'ok':True}
+        result=set_post_reaction(con,post_id,user['id'],'like' if req.liked else None)
+    return {'ok':True,**result}
 
 
+@api.put('/api/profile-posts/{post_id}/reaction')
+async def react_to_post(post_id:int,req:ReactionInput,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        con.execute('BEGIN IMMEDIATE')
+        result=set_post_reaction(con,post_id,user['id'],req.reaction)
+    return {'ok':True,**result}
+
+
+@api.put('/api/profile-posts/{post_id}/save')
+async def save_post(post_id:int,req:SavedInput,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as con:
+        con.execute('BEGIN IMMEDIATE')
+        if req.saved:
+            visible_comment_post(con,post_id,user['id'])
+            con.execute('INSERT OR IGNORE INTO saved_posts(user_id,post_id,saved_at) VALUES(?,?,?)',(user['id'],post_id,now_iso()))
+        else:
+            con.execute('DELETE FROM saved_posts WHERE user_id=? AND post_id=?',(user['id'],post_id))
+    return {'ok':True,'saved':req.saved}
 
 
 class GroupCreate(BaseModel):
@@ -1290,15 +1423,108 @@ async def social_alerts(x_telegram_init_data:str=Header(default='')):
         if friends:alerts.append({'kind':'friend','title':'Friend requests','count':friends})
         direct=c.execute('SELECT COUNT(*) FROM direct_messages WHERE recipient_id=? AND read_at IS NULL',(u['id'],)).fetchone()[0]
         if direct:alerts.append({'kind':'direct','title':'Direct messages','count':direct})
+        activity=c.execute("""SELECT COUNT(*) FROM post_activity a JOIN users u ON u.id=a.actor_id
+            JOIN profile_posts p ON p.id=a.post_id AND p.user_id=a.user_id
+            WHERE a.user_id=? AND a.read_at IS NULL
+            AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)""",(u['id'],)).fetchone()[0]
+        if activity:alerts.append({'kind':'post','title':'Post activity','count':activity})
     return {'alerts':alerts,'total':sum(a['count'] for a in alerts)}
 
-@api.get('/api/feed')
-async def social_feed(page:int=Query(default=1,ge=1,le=1000000),x_telegram_init_data:str=Header(default='')):
-    verify_init_data(x_telegram_init_data)
-    with db() as c:
-        rows=c.execute("SELECT p.id,p.user_id,p.body,p.created_at,s.display_name,s.photo FROM profile_posts p JOIN social_profiles s ON s.user_id=p.user_id WHERE s.published=1 ORDER BY p.id DESC LIMIT 20 OFFSET ?",((page-1)*20,)).fetchall()
-    return {'posts':[dict(r) for r in rows],'page':page}
 
+@api.get('/api/post-activity')
+async def list_post_activity(x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        rows=c.execute("""SELECT a.kind,a.post_id,a.created_at,a.read_at,
+            COALESCE(s.display_name,v.first_name,'Member') AS name
+            FROM post_activity a JOIN users v ON v.id=a.actor_id
+            JOIN profile_posts p ON p.id=a.post_id AND p.user_id=a.user_id
+            LEFT JOIN social_profiles s ON s.user_id=a.actor_id
+            WHERE a.user_id=? AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=v.telegram_id)
+            ORDER BY a.created_at DESC,a.event_key DESC LIMIT 50""",(u['id'],)).fetchall()
+    return {'activity':[dict(r) for r in rows]}
+
+
+@api.post('/api/post-activity/read')
+async def read_post_activity(x_telegram_init_data:str=Header(default='')):
+    u=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('UPDATE post_activity SET read_at=? WHERE user_id=? AND read_at IS NULL',(now_iso(),u['id']))
+    return {'ok':True}
+
+
+@api.get('/api/feed')
+async def social_feed(page:int=Query(default=1,ge=1,le=1000000),mode:Literal['community','friends','saved']='community',x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    uid=user['id']
+    with db() as c:
+        sql="""SELECT p.*, COALESCE(s.display_name,u.first_name,'Member') AS display_name,
+            COALESCE(s.photo,'') AS photo, COALESCE(s.published,0) AS published
+            FROM profile_posts p JOIN users u ON u.id=p.user_id
+            LEFT JOIN social_profiles s ON s.user_id=p.user_id
+            WHERE (s.published=1 OR p.user_id=?)
+            AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)"""
+        params=[uid]
+        if mode=='friends':
+            sql+=" AND (p.user_id=? OR EXISTS(SELECT 1 FROM friendships f WHERE f.status='accepted' AND ((f.requester=? AND f.recipient=p.user_id) OR (f.recipient=? AND f.requester=p.user_id))))"
+            params.extend([uid,uid,uid])
+        elif mode=='saved':
+            sql+=" AND EXISTS(SELECT 1 FROM saved_posts b WHERE b.user_id=? AND b.post_id=p.id)"
+            params.append(uid)
+        rows=c.execute(sql+' ORDER BY p.id DESC LIMIT 21 OFFSET ?',(*params,(page-1)*20)).fetchall()
+        posts=[post_view(c,r,uid) for r in rows[:20]]
+    return {'posts':posts,'page':page,'has_more':len(rows)>20}
+
+
+class StoryInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    caption: str = Field(default='',max_length=300)
+    image: str = Field(default='',max_length=410000)
+    @field_validator('image')
+    @classmethod
+    def photo(cls,value):
+        return valid_social_image(value)
+    @model_validator(mode='after')
+    def nonblank(self):
+        self.caption=self.caption.strip()
+        if not self.caption and not self.image:
+            raise ValueError('Write a story or add a photo.')
+        return self
+
+
+@api.get('/api/stories')
+async def list_stories(page:int=Query(default=1,ge=1,le=1000000),x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        rows=c.execute("""SELECT st.*,COALESCE(s.display_name,u.first_name,'Member') AS display_name,
+            COALESCE(s.photo,'') AS photo FROM member_stories st JOIN users u ON u.id=st.user_id
+            LEFT JOIN social_profiles s ON s.user_id=st.user_id
+            WHERE st.expires_at>? AND (s.published=1 OR st.user_id=?)
+            AND NOT EXISTS(SELECT 1 FROM removed_members r WHERE r.telegram_id=u.telegram_id)
+            ORDER BY st.id DESC LIMIT 13 OFFSET ?""",(time.time(),user['id'],(page-1)*12)).fetchall()
+    return {'stories':[dict(r) for r in rows[:12]],'has_more':len(rows)>12}
+
+
+@api.post('/api/stories')
+async def create_story(req:StoryInput,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        c.execute('DELETE FROM member_stories WHERE expires_at<=?',(time.time(),))
+        count=c.execute('SELECT COUNT(*) FROM member_stories WHERE user_id=?',(user['id'],)).fetchone()[0]
+        if count>=10:raise HTTPException(429,'You can have up to 10 active stories.')
+        sid=c.execute('INSERT INTO member_stories(user_id,caption,image,created_at,expires_at) VALUES(?,?,?,?,?)',
+            (user['id'],req.caption,req.image,now_iso(),time.time()+86400)).lastrowid
+    return {'ok':True,'id':sid}
+
+
+@api.delete('/api/stories/{story_id}')
+async def delete_story(story_id:int,x_telegram_init_data:str=Header(default='')):
+    user=get_or_create_user(verify_init_data(x_telegram_init_data))
+    with db() as c:
+        result=c.execute('DELETE FROM member_stories WHERE id=? AND user_id=?',(story_id,user['id']))
+        if not result.rowcount:raise HTTPException(404,'Story not found.')
+    return {'ok':True}
 
 
 @api.get('/api/direct')
