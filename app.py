@@ -1247,6 +1247,9 @@ class GroupCreate(BaseModel):
         if not v.strip():raise ValueError('Enter a group name.')
         return v.strip()
 
+class GroupCreateWithMembers(GroupCreate):
+    member_ids: list[int] = Field(default_factory=list,max_length=99)
+
 class GroupInvite(BaseModel):
     member_id:int=Field(gt=0)
 
@@ -1276,13 +1279,17 @@ async def list_groups(x_telegram_init_data:str=Header(default='')):
 
 
 @api.post('/api/groups')
-async def create_group(req:GroupCreate,x_telegram_init_data:str=Header(default='')):
+async def create_group(req:GroupCreateWithMembers,x_telegram_init_data:str=Header(default='')):
     u=get_or_create_user(verify_init_data(x_telegram_init_data))
     with db() as c:
         c.execute('BEGIN IMMEDIATE')
         if c.execute('SELECT COUNT(*) FROM chat_groups WHERE owner_id=?',(u['id'],)).fetchone()[0]>=20:raise HTTPException(409,'You can create up to 20 groups.')
         gid=c.execute('INSERT INTO chat_groups(name,owner_id,created_at) VALUES(?,?,?)',(req.name,u['id'],now_iso())).lastrowid
         c.execute("INSERT INTO chat_members VALUES(?,?,'active')",(gid,u['id']))
+        for member_id in set(req.member_ids)-{u['id']}:
+            if not c.execute('SELECT 1 FROM social_profiles WHERE user_id=? AND published=1',(member_id,)).fetchone():raise HTTPException(404,'Choose members with published profiles.')
+            c.execute("INSERT INTO chat_members VALUES(?,?,'invited')",(gid,member_id))
+            queue_phone_alert(c,'invite:'+str(uuid.uuid4()),member_id,u['id'],'invite','TMG CLUB: You have a new group invitation. Open Alerts to respond.',gid)
     return {'id':gid}
 
 
